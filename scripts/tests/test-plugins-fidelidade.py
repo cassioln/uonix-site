@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+"""Fidelidade entre o ensaio e produção (P0-2): o ensaio só vale para o que produção de fato roda.
+
+Em 2026-11-25 o WooCommerce 11.3.1 só passou na jornada com o mu-plugin 34 do master, que ainda não
+estava em produção. Nada na esteira comparava o código gerenciado nem o ambiente: quem percebeu fui eu,
+lendo o log. Aqui: o manifesto do código gerenciado de produção contra o que o contêiner do ensaio serve,
+o ambiente (PHP, WP-CLI, MariaDB), o que o lock grava e o que `aplicar-producao` recusa.
+
+Sem rede, sem Podman e sem SSH."""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+RAIZ = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(RAIZ / "scripts" / "plugins"))
+falhas: list[str] = []
+
+
+def checar(cond: bool, msg: str) -> None:
+    if not cond:
+        falhas.append(msg)
+
+
+try:
+    import fidelidade  # noqa: E402
+except ModuleNotFoundError:
+    print("FAIL:\n  - scripts/plugins/fidelidade.py ainda não existe (P0-2)")
+    sys.exit(1)
+import lock as lockmod  # noqa: E402
+import ler_saida  # noqa: E402
+
+
+def h(texto: str) -> str:
+    return hashlib.sha256(texto.encode()).hexdigest()
+
+
+def linhas(arquivos: dict[str, str]) -> str:
+    """Manifesto bruto como o servidor o imprime: `<sha256>  <caminho>`, uma linha por arquivo."""
+    return "".join(f"{h(c)}  {p}\n" for p, c in arquivos.items())
+
+
+# Árvore do que o deploy publica.
+ARV = {
+    "themes/kadence-child/functions.php": "<?php // tema",
+    "themes/kadence-child/snippets/01.php": "<?php // 01",
+    "mu-plugins/uonix-core.php": "<?php // core",
+    "mu-plugins/uonix-woocommerce/module.php": "<?php // module",
+    "mu-plugins/uonix-woocommerce/34-checkout-pais-oculto.php": "<?php // 34",
+}
+ENS = {p: h(c) for p, c in ARV.items()}
+N34 = "mu-plugins/uonix-woocommerce/34-checkout-pais-oculto.php"
+MODULE = "mu-plugins/uonix-woocommerce/module.php"
+AMB = {"php": "8.5.12", "wp_cli": "3.0.1", "db": "10.11.19-MariaDB-ubu2204"}
+AMB_PROD = {"php": "8.5.13", "wp_cli": "3.0.1", "db": "10.11.19-MariaDB-ubu2204"}
+
+# --------------------------------------------------------------------------- #
+# 1. escopo: o mesmo do prepare-deploy-bundle.sh
+# --------------------------------------------------------------------------- #
+for caminho, esperado in (
+    ("themes/kadence-child/functions.php", True),
+    ("themes/kadence-child/woocommerce/emails/x.php", True),
+    ("themes/kadence-child/.DS_Store", False),
+    ("themes/kadence-child/snippets/._x.php", False),
+    ("mu-plugins/uonix-core.php", True),
+    (MODULE, True),
+    ("mu-plugins/uonix-local/mailpit.php", False),      # o módulo local nunca vai a produção
+    ("mu-plugins/uonix-local/module.php", False),
+    ("mu-plugins/.DS_Store", False),
+    ("mu-plugins/solto.php", False),                    # arquivo solto fora de uonix-*/ não entra no bundle
+    ("mu-plugins/uonix-solto.php", False),
+    ("mu-plugins/outro-modulo/x.php", False),
+    ("wp-content/themes/kadence-child/x.php", False),   # caminho relativo errado
+):
+    checar(fidelidade.gerenciado(caminho) is esperado, f"gerenciado({caminho!r}) deveria ser {esperado}")
+
+# --------------------------------------------------------------------------- #
+# 2. manifesto: lê a saída do servidor, recusa o que não é manifesto
+# --------------------------------------------------------------------------- #
+checar(fidelidade.ler_manifesto(linhas(ARV)) == ENS, "manifesto lido errado")
+extra_local = f"{h('x')}  mu-plugins/uonix-local/x.php\n{h('y')}  themes/kadence-child/.DS_Store\n"
+checar(fidelidade.ler_manifesto(linhas(ARV) + extra_local) == ENS, "arquivos fora do escopo gerenciado não entram no manifesto lido")
+for ruim, motivo in (
+    ("isto não é um manifesto\n", "linha sem hash"),
+    (f"{'g' * 64}  themes/kadence-child/x.php\n", "hash que não é hexadecimal"),
+    (f"{'a' * 63}  themes/kadence-child/x.php\n", "hash curto"),
+    (f"{'a' * 64} themes/kadence-child/x.php\n", "um espaço só no lugar de dois"),
+    (f"{'a' * 64}  themes/kadence-child/../../wp-config.php\n", "caminho com .."),
+    (f"{'a' * 64}  /etc/passwd\n", "caminho absoluto"),
+    (linhas(ARV) + linhas({"themes/kadence-child/functions.php": "outro"}), "caminho repetido com hash diferente"),
+):
+    try:
+        fidelidade.ler_manifesto(ruim)
+        falhas.append(f"manifesto ruim deveria ser recusado: {motivo}")
+    except fidelidade.FidelidadeInvalida:
+        pass
+for vazio in ("", "\n\n", extra_local):
+    try:
+        fidelidade.ler_manifesto(vazio)
+        falhas.append(f"manifesto sem nenhum arquivo gerenciado deveria ser recusado: {vazio[:30]!r}")
+    except fidelidade.FidelidadeInvalida:
+        pass
+
+# --------------------------------------------------------------------------- #
+# 3. comparação: nomeia o que diverge, nos dois sentidos
+# --------------------------------------------------------------------------- #
+checar(fidelidade.comparar(ENS, dict(ENS)) == {"so_ensaio": [], "so_producao": [], "diferentes": []}, "iguais deveria dar vazio")
+
+# o caso de 2026-11-25: o ensaio serve o 34 e o module.php novo, produção ainda não
+prod_antigo = {p: s for p, s in ENS.items() if p != N34}
+prod_antigo[MODULE] = h("<?php // module antigo")
+d = fidelidade.comparar(ENS, prod_antigo)
+checar(d["so_ensaio"] == [N34], f"faltou nomear o arquivo que produção não tem: {d}")
+checar(d["diferentes"] == [MODULE], f"faltou nomear o arquivo com conteúdo diferente: {d}")
+checar(d["so_producao"] == [], f"nada deveria sobrar só em produção: {d}")
+
+# o inverso: produção tem arquivo que o ensaio não tem (o próximo deploy o apagaria com rsync --delete)
+prod_extra = dict(ENS)
+prod_extra["mu-plugins/uonix-woocommerce/99-so-em-producao.php"] = h("x")
+checar(fidelidade.comparar(ENS, prod_extra)["so_producao"] == ["mu-plugins/uonix-woocommerce/99-so-em-producao.php"],
+       "arquivo só em produção não nomeado")
+checar(fidelidade.comparar(ENS, {})["so_ensaio"] == sorted(ARV), "lista deveria vir ordenada")
+
+# --------------------------------------------------------------------------- #
+# 4. o escopo do módulo é o MESMO do bundle de deploy (o manifest que o deploy confere em produção)
+# --------------------------------------------------------------------------- #
+def arvore_repositorio(raiz: pathlib.Path) -> dict[str, str]:
+    saida = {}
+    for base in ("themes/kadence-child", "mu-plugins"):
+        for arquivo in sorted((raiz / base).rglob("*")):
+            caminho = arquivo.relative_to(raiz).as_posix()
+            if arquivo.is_file() and not arquivo.is_symlink() and fidelidade.gerenciado(caminho):
+                saida[caminho] = hashlib.sha256(arquivo.read_bytes()).hexdigest()
+    return saida
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    bundle = pathlib.Path(tmp) / "bundle"
+    r = subprocess.run(["bash", str(RAIZ / "scripts/prepare-deploy-bundle.sh"), "--environment=production", f"--output={bundle}"],
+                       capture_output=True, text=True)
+    checar(r.returncode == 0, f"prepare-deploy-bundle.sh falhou: {r.stderr[-200:]}")
+    if r.returncode == 0:
+        do_bundle = {}
+        for linha in (bundle / "manifest.sha256").read_text().splitlines():
+            sha, caminho = linha.split("  ", 1)
+            do_bundle[caminho.replace("theme/", "themes/kadence-child/", 1) if caminho.startswith("theme/") else caminho] = sha
+        real = arvore_repositorio(RAIZ)
+        checar(real == do_bundle, "o escopo do fidelidade.py divergiu do bundle de deploy: "
+               f"só no bundle {sorted(set(do_bundle) - set(real))[:3]}, só no meu {sorted(set(real) - set(do_bundle))[:3]}")
+
+# --------------------------------------------------------------------------- #
+# 5. ambiente de produção
+# --------------------------------------------------------------------------- #
+checar(fidelidade.ler_ambiente(json.dumps(AMB_PROD)) == AMB_PROD, "ambiente lido errado")
+for ruim in ("", "nao-json", '{"php":"8.5.13"}', '{"php":"","wp_cli":"3.0.1","db":"x"}', '{"php":"8.5; rm","wp_cli":"3.0.1","db":"x"}',
+             '{"php":"8.5.13","wp_cli":"3.0.1","db":"x\\ny"}', '["php"]'):
+    try:
+        fidelidade.ler_ambiente(ruim)
+        falhas.append(f"ambiente ruim deveria ser recusado: {ruim!r}")
+    except fidelidade.FidelidadeInvalida:
+        pass
+checar(fidelidade.comparar_ambiente(AMB, AMB_PROD) == [], "só o patch (8.5.12 x 8.5.13) não é divergência")
+dif = fidelidade.comparar_ambiente({"php": "8.4.1", "wp_cli": "2.12.0", "db": "10.6.1-MariaDB"}, AMB_PROD)
+checar([x["item"] for x in dif] == ["php", "wp_cli", "db"], f"série diferente deveria divergir nos três: {dif}")
+
+# --------------------------------------------------------------------------- #
+# 6. agregado: um hash do manifesto inteiro, determinístico
+# --------------------------------------------------------------------------- #
+a1 = fidelidade.agregado(ENS)
+checar(a1 == h("".join(f"{s}  {p}\n" for p, s in sorted(ENS.items()))), "agregado deveria ser o sha256 das linhas ordenadas por caminho")
+checar(a1 == fidelidade.agregado(dict(reversed(list(ENS.items())))), "agregado não pode depender da ordem de inserção")
+mudado = dict(ENS)
+mudado[MODULE] = h("<?php // outro")
+checar(fidelidade.agregado(mudado) != a1, "mudar um arquivo deveria mudar o agregado")
+checar(fidelidade.agregado({k: v for k, v in ENS.items() if k != N34}) != a1, "tirar um arquivo deveria mudar o agregado")
+
+# --------------------------------------------------------------------------- #
+# 7. avaliar(): o que o lock grava (JSON puro)
+# --------------------------------------------------------------------------- #
+PROD_OK = {"manifesto": dict(ENS), "ambiente": AMB_PROD}
+ok = fidelidade.avaliar(ENS, AMB, PROD_OK)
+checar(ok["codigo_confere"] is True and ok["arquivos"] == len(ENS) and ok["manifesto_sha256"] == a1 and ok["divergencias_ambiente"] == [],
+       f"avaliação verde errada: {ok}")
+ruim = fidelidade.avaliar(ENS, AMB, {"manifesto": prod_antigo, "ambiente": AMB_PROD})
+checar(ruim["codigo_confere"] is False and ruim["so_ensaio"] == [N34] and ruim["diferentes"] == [MODULE], f"avaliação vermelha errada: {ruim}")
+checar(json.loads(json.dumps(ruim)) == ruim and json.loads(json.dumps(ok)) == ok, "o resultado precisa ser JSON puro (vai dentro do lock selado)")
+sem_leitura = fidelidade.avaliar(ENS, AMB, None)
+checar(sem_leitura["codigo_confere"] is False and "inventário" in sem_leitura["motivo"], f"sem a leitura de produção deveria ser vermelho com motivo: {sem_leitura}")
+com_erro = fidelidade.avaliar(ENS, AMB, {"erro": "manifesto incompleto"})
+checar(com_erro["codigo_confere"] is False and "manifesto incompleto" in com_erro["motivo"], f"erro de leitura deveria virar motivo: {com_erro}")
+amb_dif = fidelidade.avaliar(ENS, {"php": "8.4.1", "wp_cli": "3.0.1", "db": AMB["db"]}, PROD_OK)
+checar(amb_dif["codigo_confere"] is True and [x["item"] for x in amb_dif["divergencias_ambiente"]] == ["php"],
+       f"série de PHP diferente é aviso e não bloqueia o código: {amb_dif}")
+grande = {f"themes/kadence-child/{n}.php": h(str(n)) for n in range(60)}
+vermelho = fidelidade.avaliar(grande, AMB, {"manifesto": {}, "ambiente": AMB_PROD})
+checar(len(vermelho["so_ensaio"]) == 20 and vermelho["total_so_ensaio"] == 60, f"a lista deveria ser cortada em 20 com o total: {len(vermelho['so_ensaio'])}")
+
+# --------------------------------------------------------------------------- #
+# 8. formato_invalido: o lock só é recusado por estar MALFORMADO. Divergência de código registrada no
+#    ensaio é informação: quem decide é a leitura de produção na hora de aplicar, porque o deploy
+#    pendente pode ter saído depois do ensaio (e refazer 20 minutos de ensaio por isso seria à toa).
+# --------------------------------------------------------------------------- #
+checar(fidelidade.formato_invalido(None) is None, "lock antigo, sem o campo, não é recusado")
+for rotulo, valor in (("verde", ok), ("com divergência", ruim), ("sem a leitura de produção", sem_leitura), ("com erro de leitura", com_erro)):
+    checar(fidelidade.formato_invalido(valor) is None, f"fidelidade {rotulo} e bem formada: não pode ser recusada pelo lock ({fidelidade.formato_invalido(valor)})")
+for estranho in ({"codigo_confere": "sim", "manifesto_sha256": "a" * 64}, {}, {"codigo_confere": True},
+                 {"codigo_confere": True, "manifesto_sha256": "curto"}, {"manifesto_sha256": "a" * 64}, "texto", [], 7):
+    checar(fidelidade.formato_invalido(estranho) is not None, f"fidelidade malformada não pode passar: {estranho!r}")
+
+# --------------------------------------------------------------------------- #
+# 8b. o que o ensaio grava quando não consegue medir, o ambiente que não foi lido e o texto do relatório
+# --------------------------------------------------------------------------- #
+sujo = fidelidade.avaliar(ENS, AMB, {"erro": "linha ruim\n\x1b[31m: " + "x" * 500})
+checar(all(32 <= ord(c) < 127 or ord(c) > 160 for c in sujo["motivo"]) and len(sujo["motivo"]) < 330,
+       f"o erro lido de produção entra no lock sem controles e com tamanho limitado ({len(sujo['motivo'])}): {sujo['motivo'][:80]!r}")
+
+prod_sem_amb = fidelidade.avaliar(ENS, AMB, {"manifesto": dict(ENS), "erro_ambiente": "ambiente de produção ilegível: x"})
+checar(prod_sem_amb["codigo_confere"] is True and prod_sem_amb["divergencias_ambiente"] == [] and "produção" in prod_sem_amb.get("motivo_ambiente", ""),
+       f"ambiente de PRODUÇÃO ilegível: o código ainda é comparado, o motivo do ambiente fica: {prod_sem_amb}")
+sem_amb = fidelidade.avaliar(ENS, {}, PROD_OK)
+checar(sem_amb["codigo_confere"] is True and sem_amb["divergencias_ambiente"] == [] and sem_amb.get("motivo_ambiente"),
+       f"ambiente do ensaio não lido: o código ainda é comparado, o ambiente não vira divergência falsa, e o motivo fica: {sem_amb}")
+
+texto_ok = "\n".join(fidelidade.descrever(ok))
+checar("igual" in texto_ok and f"{len(ENS)} arquivos" in texto_ok, f"relatório verde: {texto_ok!r}")
+texto_ruim = "\n".join(fidelidade.descrever(ruim))
+checar("DIVERGE" in texto_ruim and N34 in texto_ruim and MODULE in texto_ruim and "deploy" in texto_ruim.lower(),
+       f"relatório com divergência deveria nomear os arquivos e mandar publicar: {texto_ruim!r}")
+checar("NÃO CONFERIDA" in "\n".join(fidelidade.descrever(sem_leitura)) and sem_leitura["motivo"] in "\n".join(fidelidade.descrever(sem_leitura)),
+       "relatório sem leitura de produção deveria dizer NÃO CONFERIDA com o motivo")
+texto_amb = "\n".join(fidelidade.descrever(amb_dif))
+checar("php" in texto_amb and "8.4.1" in texto_amb and "8.5.13" in texto_amb, f"relatório deveria mostrar a divergência de ambiente: {texto_amb!r}")
+checar("ambiente" in "\n".join(fidelidade.descrever(sem_amb)).lower() and "não" in "\n".join(fidelidade.descrever(sem_amb)).lower(),
+       "relatório deveria dizer que o ambiente do ensaio não foi lido")
+
+# O mesmo `wp eval` roda no ensaio e em produção; como o texto vive em duas linguagens, o teste amarra os dois
+checar("WP_CLI_VERSION" in fidelidade.EVAL_AMBIENTE and "'" not in fidelidade.EVAL_AMBIENTE,
+       "EVAL_AMBIENTE tem de ser PHP sem aspas simples (vai entre aspas simples no comando remoto)")
+
+# --------------------------------------------------------------------------- #
+# 9. lock.py: aceita o lock bem formado (com ou sem divergência registrada) e o antigo; recusa o malformado;
+#    o sha continua cobrindo o campo
+# --------------------------------------------------------------------------- #
+AGORA = dt.datetime(2026, 12, 12, 20, 0, 0)
+
+
+def lock_com(fid, gerado="2026-12-12T19:00:00"):
+    corpo = {"gerado_em": gerado, "php_local": "8.5.12", "wpcli_local": "WP-CLI 3.0.1", "resultado": "verde", "fora": [],
+             "itens": [{"slug": "google-site-kit", "tipo": "plugin", "de": "1.0", "para": "1.1", "camada": "acoplada", "aplicacao": "lote"}]}
+    if fid is not ...:
+        corpo["fidelidade"] = fid
+    corpo["sha256"] = hashlib.sha256(json.dumps(corpo, ensure_ascii=False, indent=1).encode()).hexdigest()
+    return corpo
+
+
+for rotulo, valor in (("verde", ok), ("com divergência", ruim), ("antigo, sem o campo", ...)):
+    checar(len(lockmod.validar(lock_com(valor), AGORA, 72)[0]) == 12, f"lock {rotulo} deveria ser aceito pelo validador")
+try:
+    lockmod.validar(lock_com({"codigo_confere": True}), AGORA, 72)
+    falhas.append("lock com fidelidade malformada deveria ser recusado")
+except lockmod.LockInvalido as erro:
+    checar("fidelidade" in str(erro), f"a recusa deveria dizer que é a fidelidade: {erro}")
+adulterado = lock_com(ruim)
+adulterado["fidelidade"] = ok
+try:
+    lockmod.validar(adulterado, AGORA, 72)
+    falhas.append("trocar a fidelidade de vermelha para verde depois do ensaio deveria quebrar o sha256")
+except lockmod.LockInvalido as erro:
+    checar("sha256" in str(erro), f"adulteração do campo deveria cair no sha256: {erro}")
+
+# --------------------------------------------------------------------------- #
+# 10. conferir_producao: na hora de aplicar, o manifesto lido AGORA de produção tem de ser o que o ensaio exercitou
+# --------------------------------------------------------------------------- #
+bruto_igual = linhas(ARV) + extra_local
+
+
+def ssh_ok(manifesto=bruto_igual, total=None):
+    n = len([l for l in manifesto.splitlines() if l.strip()]) if total is None else total
+    return f"JANELA-ABERTA\n\n@@MANIFESTO\n{manifesto}@@MANIFESTO_TOTAL\n{n}\n"
+
+okc, msg = fidelidade.conferir_producao(bruto_igual, ok)
+checar(okc is True and "igual ao do ensaio" in msg, f"produção igual ao ensaio deveria passar: {msg}")
+
+# o ensaio já tinha achado diferença (deploy pendente), e o deploy saiu depois: o lock segue valendo
+okc, msg = fidelidade.conferir_producao(bruto_igual, ruim)
+checar(okc is True and "já foi feito" in msg, f"depois do deploy, produção igual ao ensaio deveria passar e dizer isso: {msg}")
+
+# o ensaio achou diferença e produção AINDA não a tem: nomeia o arquivo e manda publicar
+okc, msg = fidelidade.conferir_producao(linhas({p: c for p, c in ARV.items() if p != N34}), ruim)
+checar(okc is False and "34-checkout-pais-oculto.php" in msg and "deploy" in msg.lower() and "continua válido" in msg,
+       f"deploy pendente deveria nomear o arquivo, mandar publicar e dizer que o lock continua válido: {msg}")
+
+# o ensaio estava igual e produção mudou depois (um deploy no meio do ciclo, uma edição direta)
+mudou = linhas({**ARV, MODULE: "<?php // deploy novo no meio"})
+okc, msg = fidelidade.conferir_producao(mudou, ok)
+checar(okc is False and "mudou desde o ensaio" in msg and "refaça o ensaio" in msg, f"produção que mudou deveria recusar com o motivo: {msg}")
+
+# sem a leitura de produção no ensaio (inventário antigo), o motivo é genérico, mas a conferência vale do mesmo jeito
+okc, msg = fidelidade.conferir_producao(mudou, sem_leitura)
+checar(okc is False and "não é o que o ensaio exercitou" in msg, f"sem lista de arquivos, a recusa deveria ser genérica: {msg}")
+okc, msg = fidelidade.conferir_producao(bruto_igual, sem_leitura)
+checar(okc is True and "já foi feito" not in msg,
+       f"inventário antigo no ensaio, mas produção igual ao ensaio agora: passa, sem afirmar um deploy que ninguém registrou: {msg}")
+
+for ruim_bruto, rotulo in (("", "leitura vazia"), ("lixo\n", "leitura ilegível"), (extra_local, "só arquivos fora do escopo")):
+    okc, msg = fidelidade.conferir_producao(ruim_bruto, ok)
+    checar(okc is False and "manifesto" in msg, f"{rotulo} deveria recusar (fail-closed): {msg}")
+okc, msg = fidelidade.conferir_producao("", None)
+checar(okc is True and "AVISO" in msg, f"lock antigo segue, com aviso de que o código não foi conferido: {msg}")
+
+with tempfile.TemporaryDirectory() as tmp:
+    arq = pathlib.Path(tmp) / "lock.json"
+    arq.write_text(json.dumps(lock_com(ok), ensure_ascii=False, indent=1))
+    script = str(RAIZ / "scripts/plugins/fidelidade.py")
+    r = subprocess.run([sys.executable, script, "conferir", "--lock", str(arq)], input=bruto_igual, capture_output=True, text=True)
+    checar(r.returncode == 0, f"CLI com produção igual deveria sair 0 (saiu {r.returncode}): {r.stderr}")
+    r = subprocess.run([sys.executable, script, "conferir", "--lock", str(arq)], input=mudou, capture_output=True, text=True)
+    checar(r.returncode == 2 and "mudou desde o ensaio" in r.stderr, f"CLI com produção diferente deveria sair 2 (saiu {r.returncode}): {r.stderr}")
+    r = subprocess.run([sys.executable, script, "conferir", "--lock", str(pathlib.Path(tmp) / "nao-existe.json")], input="", capture_output=True, text=True)
+    checar(r.returncode == 2, "lock ilegível deveria sair 2")
+    # --resposta-bruta: o stdin é a resposta da conexão (JANELA-ABERTA + manifesto marcado), como o aplicar-producao a recebe
+    r = subprocess.run([sys.executable, script, "conferir", "--lock", str(arq), "--resposta-bruta"], input=ssh_ok(), capture_output=True, text=True)
+    checar(r.returncode == 0 and "igual ao do ensaio" in r.stdout, f"resposta bruta igual ao ensaio deveria sair 0 (saiu {r.returncode}): {r.stdout} {r.stderr}")
+    r = subprocess.run([sys.executable, script, "conferir", "--lock", str(arq), "--resposta-bruta"], input=ssh_ok(total=3), capture_output=True, text=True)
+    checar(r.returncode == 2 and "incompleto" in r.stderr, f"resposta bruta cortada deveria sair 2 (saiu {r.returncode}): {r.stderr}")
+    arq_antigo = pathlib.Path(tmp) / "antigo.json"
+    arq_antigo.write_text(json.dumps(lock_com(...), ensure_ascii=False, indent=1))
+    r = subprocess.run([sys.executable, script, "conferir", "--lock", str(arq_antigo), "--resposta-bruta"], input="JANELA-ABERTA\n", capture_output=True, text=True)
+    checar(r.returncode == 0 and "AVISO" in r.stdout, f"lock antigo não precisa do manifesto na resposta (saiu {r.returncode}): {r.stdout} {r.stderr}")
+
+# --------------------------------------------------------------------------- #
+# 10b. extrair_manifesto: o que a conexão do aplicar-producao devolve depois de JANELA-ABERTA
+#      (manifesto marcado, com o total impresso depois da última linha)
+# --------------------------------------------------------------------------- #
+checar(fidelidade.extrair_manifesto(ssh_ok()) == bruto_igual.rstrip("\n"), "extrair deveria devolver as linhas do manifesto, sem os marcadores")
+checar(fidelidade.ler_manifesto(fidelidade.extrair_manifesto(ssh_ok())) == ENS, "o texto extraído deveria passar pelo ler_manifesto")
+for rotulo, texto in (
+    ("sem o total (conexão cortada)", f"JANELA-ABERTA\n@@MANIFESTO\n{bruto_igual}"),
+    ("total diferente das linhas", ssh_ok(total=3)),
+    ("total que não é número", ssh_ok(total="muitos")),
+    ("sem o marcador do manifesto", "JANELA-ABERTA\nlixo\n"),
+    ("manifesto com zero linhas", ssh_ok(manifesto="", total=0)),
+    ("saída vazia", ""),
+):
+    try:
+        fidelidade.extrair_manifesto(texto)
+        falhas.append(f"extrair [{rotulo}] deveria ser recusado")
+    except fidelidade.FidelidadeInvalida:
+        pass
+r = subprocess.run([sys.executable, str(RAIZ / "scripts/plugins/fidelidade.py"), "extrair"], input=ssh_ok(), capture_output=True, text=True)
+checar(r.returncode == 0 and r.stdout.strip() == bruto_igual.strip(), f"CLI extrair deveria imprimir só as linhas do manifesto (rc={r.returncode}): {r.stderr}")
+r = subprocess.run([sys.executable, str(RAIZ / "scripts/plugins/fidelidade.py"), "extrair"], input=ssh_ok(total=3), capture_output=True, text=True)
+checar(r.returncode == 2 and r.stdout == "" and "incompleto" in r.stderr, f"CLI extrair com total errado deveria sair 2 sem imprimir nada (rc={r.returncode}): {r.stdout!r} {r.stderr}")
+
+# --------------------------------------------------------------------------- #
+# 11. ler_saida.py: a leitura de produção traz o ambiente e o manifesto, sem nunca derrubar o inventário
+# --------------------------------------------------------------------------- #
+PLUG = '[{"name":"bnfw","status":"active","version":"1.9","update":"none","update_version":"","auto_update":"off"}]'
+TEMA = '[{"name":"kadence","status":"parent","version":"1.5.2","update":"none","update_version":"","auto_update":"off"}]'
+BASE = f"@@PLUGINS\n{PLUG}\n@@TEMAS\n{TEMA}\n"
+MAN = linhas(ARV) + extra_local
+FIM = "@@FIM\n"
+
+
+def com(ambiente=json.dumps(AMB_PROD), manifesto=MAN, total=None):
+    t = f"{len(MAN.splitlines())}" if total is None else total
+    partes = BASE
+    if ambiente is not None:
+        partes += f"@@AMBIENTE\n{ambiente}\n"
+    if manifesto is not None:
+        partes += f"@@MANIFESTO\n{manifesto}"
+        if t != "":
+            partes += f"@@MANIFESTO_TOTAL\n{t}\n"
+    return partes + FIM
+
+
+dados = ler_saida.separar(com())
+checar(dados.get("producao", {}).get("manifesto") == ENS and dados["producao"].get("ambiente") == AMB_PROD,
+       f"leitura completa deveria trazer o manifesto filtrado e o ambiente: {dados.get('producao')}")
+checar("producao" not in ler_saida.separar(BASE + FIM), "sem os marcadores, o inventário não tem 'producao' (compatível com o formato anterior)")
+# O ambiente (PHP, WP-CLI, banco) é só aviso; o manifesto do código é o que decide. Um `wp eval` que falha em
+# produção (eval desligado, aviso do PHP no meio da saída) não pode levar junto a comparação do código.
+for rotulo, texto in (
+    ("ambiente com aviso de PHP antes do JSON", com(ambiente="Warning: algo\n" + json.dumps(AMB_PROD))),
+    ("ambiente incompleto", com(ambiente='{"php":"8.5.13"}')),
+    ("ambiente vazio (o eval falhou)", com(ambiente="")),
+    ("sem o marcador do ambiente", com(ambiente=None)),
+):
+    try:
+        d = ler_saida.separar(texto)
+    except ler_saida.SaidaInvalida as erro:
+        falhas.append(f"ler_saida [{rotulo}]: não pode derrubar o inventário ({erro})")
+        continue
+    prod = d.get("producao") or {}
+    checar(prod.get("manifesto") == ENS and "erro" not in prod,
+           f"ler_saida [{rotulo}]: o manifesto vale sem o ambiente: {prod}")
+    checar(isinstance(prod.get("erro_ambiente"), str) and prod["erro_ambiente"] and "ambiente" not in prod,
+           f"ler_saida [{rotulo}]: o ambiente ilegível vira erro_ambiente, sem ambiente parcial: {prod}")
+
+for rotulo, texto in (
+    ("sem o total do manifesto", com(total="")),
+    ("total diferente das linhas (conexão cortada)", com(total="3")),
+    ("total que não é número", com(total="muitos")),
+    ("manifesto com linha podre", com(manifesto=MAN + "isto não é manifesto\n", total=str(len(MAN.splitlines()) + 1))),
+    ("manifesto vazio", com(manifesto="", total="0")),
+    ("só o ambiente, sem manifesto", com(manifesto=None)),
+):
+    try:
+        d = ler_saida.separar(texto)
+    except ler_saida.SaidaInvalida as erro:
+        falhas.append(f"ler_saida [{rotulo}]: não pode derrubar o inventário ({erro})")
+        continue
+    checar([p["name"] for p in d["plugins"]] == ["bnfw"], f"ler_saida [{rotulo}]: o inventário de plugins sumiu")
+    prod = d.get("producao")
+    checar(isinstance(prod, dict) and isinstance(prod.get("erro"), str) and prod["erro"],
+           f"ler_saida [{rotulo}]: deveria guardar o motivo em producao.erro: {prod}")
+    checar(not (isinstance(prod, dict) and "manifesto" in prod), f"ler_saida [{rotulo}]: não pode guardar manifesto parcial")
+
+# --------------------------------------------------------------------------- #
+# 12. o comando remoto da leitura de produção, executado de verdade (bash, find e sha256sum reais), com
+#     um `php` falso: prova as aspas, os marcadores, a contagem e que o resultado passa pelo ler_saida
+# --------------------------------------------------------------------------- #
+ATUALIZAR = str(RAIZ / "scripts/plugins/atualizar.sh")
+SHA = "sha256sum" if subprocess.run(["bash", "-c", "command -v sha256sum"], capture_output=True).returncode == 0 else None
+
+with tempfile.TemporaryDirectory() as tmp:
+    t = pathlib.Path(tmp)
+    doc = t / "doc com espaco"            # espaço de propósito: o printf %q do comando tem de dar conta (produção é ASCII)
+    for caminho, conteudo in {**ARV, "mu-plugins/uonix-local/mailpit.php": "local", "themes/kadence-child/.DS_Store": "x"}.items():
+        (doc / "wp-content" / caminho).parent.mkdir(parents=True, exist_ok=True)
+        (doc / "wp-content" / caminho).write_text(conteudo)
+    shim = t / "bin"
+    shim.mkdir()
+    if SHA is None:
+        (shim / "sha256sum").write_text('#!/bin/sh\nexec shasum -a 256 "$@"\n')
+        (shim / "sha256sum").chmod(0o755)
+    php = t / "php"
+    php.write_text(f"""#!/usr/bin/env bash
+shift 3
+shift   # --path=...
+case "$1 $2" in
+  "plugin list") printf '%s' '{PLUG}' ;;
+  "theme list") printf '%s' '{TEMA}' ;;
+  "core version") printf '7.1.5' ;;
+  "core check-update") printf '[]' ;;
+  eval*) [ -n "${{FAKE_AMBIENTE_QUEBRA:-}}" ] && exit 1; printf '%s' '{json.dumps(AMB_PROD)}' ;;
+  *) exit 1 ;;
+esac
+""")
+    php.chmod(0o755)
+    env = {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}", "UONIX_CHECKOUT_PRINCIPAL": tmp,
+           "LOCAWEB_DOCUMENT_ROOT": str(doc), "LOCAWEB_PHP_BIN": str(php), "LOCAWEB_WP_BIN": "/x/wp-cli.phar",
+           "LOCAWEB_ACCOUNT_ROOT": str(t / "conta")}
+
+    def comando_remoto(extra=None):
+        r = subprocess.run(["bash", "-c", f'UONIX_ATUALIZAR_BIBLIOTECA=1 source "{ATUALIZAR}"; montar_comando_leitura'],
+                           capture_output=True, text=True, env={**env, **(extra or {})})
+        checar(r.returncode == 0 and r.stdout.strip(), f"montar_comando_leitura deveria existir e imprimir o comando: {r.stderr[-200:]}")
+        return r.stdout
+
+    def foto(raiz: pathlib.Path) -> dict:
+        """Tudo o que existe sob `raiz` (pastas inclusive): tamanho, mtime e hash. Criar, apagar ou alterar
+        qualquer coisa muda a foto; a mtime de uma pasta muda quando entra ou sai um arquivo."""
+        saida = {}
+        for caminho in sorted(raiz.rglob("*")):
+            rel = caminho.relative_to(raiz).as_posix()
+            st = caminho.stat()
+            saida[rel] = ("pasta", st.st_mtime_ns) if caminho.is_dir() else (st.st_size, st.st_mtime_ns, h(caminho.read_text(errors="ignore")))
+        return saida
+
+    def comando_sonda():
+        r = subprocess.run(["bash", "-c", f'UONIX_ATUALIZAR_BIBLIOTECA=1 source "{ATUALIZAR}"; montar_comando_sonda'],
+                           capture_output=True, text=True, env=env)
+        checar(r.returncode == 0 and r.stdout.strip(), f"montar_comando_sonda deveria existir e imprimir o comando: {r.stderr[-200:]}")
+        return r.stdout
+
+    cmd = comando_remoto()
+    checar(fidelidade.EVAL_AMBIENTE in cmd, "o comando remoto deveria usar o mesmo EVAL_AMBIENTE do ensaio (a comparação precisa medir a mesma coisa)")
+    checar(fidelidade.LISTAGEM in cmd, "o comando remoto deveria usar a mesma LISTAGEM do ensaio (find | sha256sum | sort | awk): "
+           "o manifesto de produção e o do ensaio precisam ser medidos do mesmo jeito")
+    if cmd.strip():
+        # Em `sh`, e não só em bash: não sei qual shell de login a hospedagem usa para `ssh host 'comando'`
+        # (no CI, `sh` é o dash; no macOS, o bash em modo POSIX, que recusa `<(...)`).
+        antes = foto(t)
+        r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env=env)
+        checar(r.returncode == 0, f"o comando remoto deveria rodar em sh POSIX e sair 0 (saiu {r.returncode}): {r.stderr[-300:]}")
+        r_bash = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env)
+        checar(r_bash.stdout == r.stdout, "bash e sh deveriam produzir a mesma saída")
+        depois = foto(t)
+        mudou_algo = sorted(k for k in set(antes) | set(depois) if antes.get(k) != depois.get(k))
+        checar(not mudou_algo, f"a leitura de produção é SOMENTE LEITURA: nada pode ser criado, apagado ou alterado ({mudou_algo[:5]})")
+        try:
+            d = ler_saida.separar(r.stdout)
+            checar([p["name"] for p in d["plugins"]] == ["bnfw"] and d["nucleo"][0]["version"] == "7.1.5", "inventário de plugins e núcleo preservado")
+            prod = d.get("producao", {})
+            checar(prod.get("manifesto") == ENS, f"o manifesto lido pelo comando remoto deveria ser o da árvore (sem uonix-local nem .DS_Store): {prod}")
+            checar(prod.get("ambiente") == AMB_PROD, f"ambiente lido errado: {prod}")
+        except ler_saida.SaidaInvalida as erro:
+            falhas.append(f"a saída do comando remoto não passou pelo ler_saida: {erro}\n{r.stdout[-400:]}")
+        # falha do eval do ambiente: o inventário e o manifesto seguem, e erro_ambiente diz por quê
+        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env={**env, "FAKE_AMBIENTE_QUEBRA": "1"})
+        try:
+            d = ler_saida.separar(r.stdout)
+            prod = d.get("producao", {})
+            checar([p["name"] for p in d["plugins"]] == ["bnfw"] and prod.get("manifesto") == ENS and "erro" not in prod
+                   and prod.get("erro_ambiente"),
+                   f"falha do ambiente não pode derrubar o inventário nem o manifesto: {prod}")
+        except ler_saida.SaidaInvalida as erro:
+            falhas.append(f"falha do eval do ambiente derrubou o inventário: {erro}")
+        # A sonda do aplicar-producao (JANELA-ABERTA + o mesmo manifesto) também roda de verdade, em sh e em bash,
+        # e também é só leitura: o teste do gate abaixo troca a função inteira por um arquivo pronto, então
+        # sem esta parte o texto que vai a produção na aplicação não seria executado por ninguém.
+        sonda = comando_sonda()
+        if sonda.strip():
+            antes = foto(t)
+            saidas = []
+            for shell in ("sh", "bash"):
+                r = subprocess.run([shell, "-c", sonda], capture_output=True, text=True, env=env)
+                saidas.append(r.stdout)
+                checar(r.returncode == 0 and r.stdout.startswith("JANELA-ABERTA\n"),
+                       f"a sonda ({shell}) deveria sair 0 e começar com JANELA-ABERTA (rc={r.returncode}): {r.stdout[:80]!r} {r.stderr[-200:]}")
+                try:
+                    checar(fidelidade.ler_manifesto(fidelidade.extrair_manifesto(r.stdout)) == ENS,
+                           f"o manifesto da sonda ({shell}) deveria ser o da árvore, sem uonix-local nem .DS_Store")
+                except fidelidade.FidelidadeInvalida as erro:
+                    falhas.append(f"a saída da sonda ({shell}) não passou pelo extrair_manifesto: {erro}")
+            checar(saidas[0] == saidas[1], "a sonda deveria produzir a mesma saída em sh e em bash")
+            mudou_algo = sorted(k for k in set(antes) | set(foto(t)) if antes.get(k) != foto(t).get(k))
+            checar(not mudou_algo, f"a sonda do aplicar é SOMENTE LEITURA ({mudou_algo[:5]})")
+        # docroot que existe mas não tem wp-content: sem manifesto, e a contagem não pode inventar linhas.
+        # O comando é montado de novo com o outro docroot: o printf %q escapa o espaço do caminho de cima,
+        # então trocar o texto no comando pronto não acharia nada.
+        vazio = t / "docroot-sem-wp-content"
+        vazio.mkdir()
+        cmd_vazio = comando_remoto({"LOCAWEB_DOCUMENT_ROOT": str(vazio)})
+        checar(str(vazio) in cmd_vazio and str(doc).replace(" ", "\\ ") not in cmd_vazio,
+               "o comando sem wp-content deveria apontar para o docroot vazio (a troca do ambiente não pegou)")
+        r = subprocess.run(["bash", "-c", cmd_vazio], capture_output=True, text=True, env={**env, "LOCAWEB_DOCUMENT_ROOT": str(vazio)})
+        try:
+            d = ler_saida.separar(r.stdout)
+            checar([p["name"] for p in d["plugins"]] == ["bnfw"], "sem wp-content o inventário de plugins precisa continuar")
+            checar("erro" in d.get("producao", {}) and "manifesto" not in d.get("producao", {}),
+                   f"sem wp-content deveria virar producao.erro, sem manifesto: {d.get('producao')}")
+        except ler_saida.SaidaInvalida as erro:
+            falhas.append(f"sem wp-content o inventário não podia ser derrubado: {erro}\n{r.stdout[-300:]}")
+
+# --------------------------------------------------------------------------- #
+# 13. aplicar-producao: a conferência vem DEPOIS da sonda e ANTES do backup; a sonda e a leitura são uma conexão só
+# --------------------------------------------------------------------------- #
+with tempfile.TemporaryDirectory() as tmp:
+    arq = pathlib.Path(tmp) / "lock.json"
+    agora = dt.datetime.now().isoformat(timespec="seconds")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("LOCAWEB_")}
+    env.update({"UONIX_CHECKOUT_PRINCIPAL": tmp, "LOCAWEB_ACCOUNT_ROOT": f"{tmp}/conta", "LOCAWEB_DOCUMENT_ROOT": f"{tmp}/doc",
+                "LOCAWEB_PHP_BIN": "/usr/bin/php", "LOCAWEB_WP_BIN": "/x/wp-cli.phar"})
+    saida_sonda = pathlib.Path(tmp) / "sonda.txt"
+
+    def aplicar(lock_corpo: dict, producao_bruto: str, janela: bool = True, resposta: str | None = None):
+        arq.write_text(json.dumps(lock_corpo, ensure_ascii=False, indent=1))
+        saida_sonda.write_text(resposta if resposta is not None else ssh_ok(producao_bruto))
+        corpo_fn = f'cat "{saida_sonda}"' if janela else "return 1"
+        roteiro = (f'UONIX_ATUALIZAR_BIBLIOTECA=1 source "{ATUALIZAR}"; '
+                   f'sondar_janela_e_ler_codigo() {{ {corpo_fn}; }}; '
+                   f'cmd_aplicar_producao --lock="{arq}" --confirmacao="ATUALIZAR PROD {lock_corpo["sha256"][:12]}"')
+        return subprocess.run(["bash", "-c", roteiro], capture_output=True, text=True, env=env)
+
+    # a) deploy ainda pendente: o ensaio exercitou o 34 e produção não o tem
+    r = aplicar(lock_com(ruim, gerado=agora), linhas({p: c for p, c in ARV.items() if p != N34}))
+    checar(r.returncode == 30 and "34-checkout-pais-oculto.php" in r.stderr and "deploy" in r.stderr.lower(),
+           f"deploy pendente deveria sair 30 nomeando o arquivo (rc={r.returncode}): {r.stderr[-300:]}")
+    checar("backup do banco" not in r.stdout, "a conferência do código precisa vir antes do backup do banco")
+
+    # b) produção mudou depois do ensaio
+    r = aplicar(lock_com(ok, gerado=agora), mudou)
+    checar(r.returncode == 30 and "mudou desde o ensaio" in r.stderr, f"produção que mudou deveria sair 30 (rc={r.returncode}): {r.stderr[-300:]}")
+    checar("backup do banco" not in r.stdout, "produção que mudou não pode chegar ao backup")
+
+    # b2) a janela abriu, mas a conexão cortou o manifesto: não é "janela fechada", e não chega ao backup
+    r = aplicar(lock_com(ok, gerado=agora), "", resposta=f"JANELA-ABERTA\n@@MANIFESTO\n{bruto_igual}")
+    checar(r.returncode == 30 and "manifesto" in r.stderr and "janela SSH" not in r.stderr,
+           f"manifesto cortado deveria sair 30 dizendo que é o manifesto (rc={r.returncode}): {r.stderr[-300:]}")
+    checar("backup do banco" not in r.stdout, "manifesto cortado não pode chegar ao backup")
+    r = aplicar(lock_com(ok, gerado=agora), "", resposta="JANELA-ABERTA\n")
+    checar(r.returncode == 30 and "manifesto" in r.stderr, f"resposta sem manifesto deveria sair 30 (rc={r.returncode}): {r.stderr[-300:]}")
+
+    # c) janela fechada
+    r = aplicar(lock_com(ok, gerado=agora), "", janela=False)
+    checar(r.returncode == 30 and "janela SSH" in r.stderr, f"janela fechada deveria sair 30 (rc={r.returncode}): {r.stderr[-300:]}")
+
+    # d) o deploy pendente já saiu: produção igual ao ensaio, o lock vale e chega ao backup
+    r = aplicar(lock_com(ruim, gerado=agora), bruto_igual)
+    checar("backup do banco" in r.stdout and "já foi feito" in r.stdout, f"depois do deploy, o mesmo lock deveria chegar ao backup: {r.stdout[-300:]} {r.stderr[-200:]}")
+
+    # e) tudo igual
+    r = aplicar(lock_com(ok, gerado=agora), bruto_igual)
+    checar("backup do banco" in r.stdout and "igual ao do ensaio" in r.stdout, f"produção igual deveria chegar ao backup: {r.stdout[-300:]} {r.stderr[-200:]}")
+
+    # f) lock anterior ao P0-2: segue, com aviso, mesmo que a resposta não traga o manifesto
+    r = aplicar(lock_com(..., gerado=agora), "", resposta="JANELA-ABERTA\n")
+    checar("backup do banco" in r.stdout and "AVISO" in r.stdout, f"lock antigo sem manifesto na resposta deveria seguir com aviso: {r.stdout[-300:]} {r.stderr[-200:]}")
+    r = aplicar(lock_com(..., gerado=agora), bruto_igual)
+    checar("backup do banco" in r.stdout and "AVISO" in r.stdout, f"lock antigo deveria chegar ao backup com aviso: {r.stdout[-300:]}")
+
+    # g) a sonda é UMA conexão: o aplicar não chama mais a sonda sozinha (sondar_janela) antes da leitura
+    fonte = pathlib.Path(ATUALIZAR).read_text()
+    corpo_aplicar = fonte[fonte.index("cmd_aplicar_producao() {"):fonte.index("registrar_aplicacao() {")] if "registrar_aplicacao() {" in fonte else ""
+    checar("sondar_janela_e_ler_codigo" in corpo_aplicar and "sondar_janela || " not in corpo_aplicar,
+           "cmd_aplicar_producao deveria usar a sonda com leitura (uma conexão), e não a sonda simples")
+
+if falhas:
+    print("FAIL:")
+    for f in falhas:
+        print(f"  - {f}")
+    sys.exit(1)
+print("OK: fidelidade entre o ensaio e produção")

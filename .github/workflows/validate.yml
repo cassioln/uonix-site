@@ -455,6 +455,9 @@ jobs:
       - name: Test plugins local rehearsal
         run: python3 scripts/tests/test-plugins-ensaio.py
 
+      - name: Test plugins rehearsal x production fidelity
+        run: python3 scripts/tests/test-plugins-fidelidade.py
+
       - name: Test plugins production apply (Mac side)
         run: python3 scripts/tests/test-plugins-aplicar.py
 

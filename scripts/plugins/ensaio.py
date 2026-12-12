@@ -41,6 +41,8 @@ import urllib.error
 import urllib.request
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import fidelidade  # noqa: E402
 # WP-CLI do ensaio: uma release fixada, com o sha512 dentro do código. A URL anterior seguia a última
 # build (builds/gh-pages), e o instrumento mudou sem aviso: 2.12.0 em 25/11 e 30/11, 3.0.1 (major) em
 # 09/12. O hash do código não sai do mesmo lugar que o arquivo, então um download adulterado é recusado.
@@ -94,6 +96,14 @@ class Local:
             if r.returncode != 0:
                 raise Falha(f"não foi possível pôr o wp-cli.phar no lugar: {r.stderr.strip()}")
         return self.wp("cli", "version").strip()
+
+    def manifesto_servido(self) -> str:
+        """O código gerenciado que o contêiner SERVE (o bind mount do checkout), no mesmo formato e com o
+        mesmo comando que produção lê (fidelidade.COMANDO_SERVIDO): marcador, `<sha256>  <caminho>` e o total."""
+        r = self._exec(["sh", "-c", fidelidade.COMANDO_SERVIDO], 120)
+        if r.returncode != 0:
+            raise Falha(f"não consegui listar o código servido pelo contêiner (exit {r.returncode}): {r.stderr.strip()[-200:]}")
+        return r.stdout
 
     def wp(self, *args: str, verificar: bool = True, timeout: int = 900) -> str:
         r = self._exec(["php", "-d", "memory_limit=512M", PHAR, "--allow-root", "--path=/var/www/html", *args], timeout)
@@ -436,6 +446,21 @@ def jornada_cotacao(local, alvo: dict, saida: pathlib.Path, etapa: str) -> dict:
     return resultado
 
 
+def codigo_servido(local) -> dict[str, str]:
+    """O manifesto do código gerenciado que o contêiner serve agora. Leitura que falha, resposta cortada ou
+    lista sem nenhum arquivo gerenciado levantam exceção: o ensaio nunca segue sem saber o que exercitou."""
+    return fidelidade.ler_manifesto(fidelidade.extrair_manifesto(local.manifesto_servido()))
+
+
+def ambiente_local(local) -> tuple[dict, str]:
+    """PHP, WP-CLI e banco do contêiner. Só aviso: se não puder ser lido, devolve ({}, motivo) e o ensaio
+    segue, porque o código gerenciado ainda é comparado."""
+    try:
+        return fidelidade.ler_ambiente(local.wp("eval", fidelidade.EVAL_AMBIENTE)), ""
+    except Exception as erro:  # noqa: BLE001
+        return {}, fidelidade.sanear(f"{type(erro).__name__}: {erro}")
+
+
 def jornada_aprovada(resultado: dict) -> bool:
     """Não confiar apenas no exit code ou em um campo ok solto."""
     return (isinstance(resultado, dict) and resultado.get("versao") == 1
@@ -509,6 +534,12 @@ def executar(local, plano: dict, inventario: dict, contratos: dict, verificar_co
         acoes = alinhar(local, inventario, proprios)
         relatorio.append(f"- alinhamento com produção: {len(acoes)} ação(ões)")
         relatorio += [f"  - {a}" for a in acoes]
+        # P0-2: o que o contêiner serve, medido antes de qualquer atualização e de novo no fim.
+        manifesto_ensaio = codigo_servido(local)
+        relatorio.append(f"- código gerenciado servido: {len(manifesto_ensaio)} arquivos (sha256 {fidelidade.agregado(manifesto_ensaio)[:12]})")
+        ambiente_ensaio, erro_ambiente = ambiente_local(local)
+        if erro_ambiente:
+            relatorio.append(f"- ambiente do ensaio não foi lido: {erro_ambiente}")
         tabelas = local.backup_banco(saida / "db-local-antes.sql.gz")
         relatorio.append(f"- backup do banco local: {tabelas} tabelas em {saida.name}/db-local-antes.sql.gz")
         alvo = alvos(local)
@@ -566,12 +597,22 @@ def executar(local, plano: dict, inventario: dict, contratos: dict, verificar_co
 
     try:
         php_local = local.wp("eval", "echo PHP_VERSION;").strip()
+        manifesto_fim = codigo_servido(local)
     except Exception as erro:  # noqa: BLE001
         return fim(20, f"falha ao fechar o ensaio: {erro}")
+    if manifesto_fim != manifesto_ensaio:
+        # Alguém editou o checkout (que o contêiner serve) no meio do ensaio: o que foi testado deixou de ser
+        # uma coisa só. Vale como um ensaio sem prova.
+        d = fidelidade.comparar(manifesto_ensaio, manifesto_fim)
+        nomes = ", ".join((d["diferentes"] + d["so_ensaio"] + d["so_producao"])[:5])
+        return fim(20, f"o código gerenciado servido pelo contêiner mudou durante o ensaio ({nomes}); refaça o ensaio com o checkout parado")
+    fid = fidelidade.avaliar(manifesto_ensaio, ambiente_ensaio, inventario.get("producao"))
+    relatorio += fidelidade.descrever(fid)
     lock = {
         "gerado_em": dt.datetime.now().isoformat(timespec="seconds"),
         "php_local": php_local,
         "wpcli_local": wpcli_local,
+        "fidelidade": fid,
         "itens": [{k: i[k] for k in ("slug", "tipo", "de", "para", "camada", "aplicacao")} for i in plano["itens"]],
         "fora": [{k: f.get(k) for k in ("slug", "de", "para", "motivo")} for f in plano["fora"]],
         "resultado": "verde",

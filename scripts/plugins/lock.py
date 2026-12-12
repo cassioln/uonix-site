@@ -11,7 +11,10 @@ Recusa o lock quando:
   ele nunca foi exercitado e não pode ir para produção por esta via;
 - algum slug é inválido (vazio, com "/", "." ou ".."), ou aparece duas vezes;
 - alguma versão tem espaço ou formato inválido, ou `aplicacao` é desconhecida;
-- `gerado_em` está no futuro ou traz fuso horário.
+- `gerado_em` está no futuro ou traz fuso horário;
+- o campo `fidelidade` (P0-2) está malformado. Lock sem esse campo (anterior ao P0-2) segue aceito, e
+  a divergência de código que o ensaio registrou não recusa o lock: o `aplicar-producao` confere o
+  código de produção na hora de aplicar.
 
 Saída padrão, quando válido: a 1ª linha é o sha256 curto (12 caracteres, usado
 na frase de confirmação); as seguintes são "slug de para camada tipo", na ordem do
@@ -32,6 +35,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from ensaio import EXCECOES_ATIVACAO  # noqa: E402
+from fidelidade import formato_invalido  # noqa: E402
 
 SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 # Versão sem espaço nem quebra de linha: a lista do job é "slug de para camada"
@@ -65,6 +69,12 @@ def validar(lock: dict, agora: dt.datetime, max_horas: float) -> tuple[str, list
         raise LockInvalido(f"gerado_em no futuro ({dados['gerado_em']})")
     if idade > max_horas:
         raise LockInvalido(f"lock tem {idade:.0f} h (máximo {max_horas:.0f} h); refaça o ensaio")
+    # Fidelidade (P0-2): só a forma do campo é validada aqui. A divergência de código registrada no ensaio
+    # não recusa o lock: o deploy pendente pode ter saído depois, e `aplicar-producao` confere o código de
+    # produção na hora (fidelidade.py conferir). Lock anterior ao P0-2, sem o campo, segue aceito.
+    motivo = formato_invalido(dados["fidelidade"]) if "fidelidade" in dados else None
+    if motivo:
+        raise LockInvalido(motivo)
     itens = dados.get("itens") or []
     if not itens:
         raise LockInvalido("lock sem itens")
