@@ -418,7 +418,7 @@ class FakeLocal:
         return "pt_BR"
 
     def preparar_wpcli(self):
-        return "WP-CLI fake"
+        return "WP-CLI FAKE-WP-CLI-3.0.1"
 
     def wp(self, *args, verificar=True, timeout=0):
         self.chamadas.append(args)
@@ -885,6 +885,106 @@ try:
         checar(env_jornada.get("PATH") == "/fixture/bin", "jornada precisa preservar PATH para Node/Podman/Chrome")
 except AttributeError:
     checar(False, "ambiente restrito da jornada ainda não implementado")
+
+# --------------------------------------------------------------------------- #
+# 7. WP-CLI do ensaio fixo numa release, com o sha512 no código (P0-3)
+#    Em 2026-12-09 o ensaio passou a baixar o WP-CLI 3.0.1 (major) onde 25/11 e 30/11 tinham
+#    usado o 2.12.0, porque a URL seguia a última build: o instrumento mudou sem aviso.
+# --------------------------------------------------------------------------- #
+import hashlib  # noqa: E402
+import re  # noqa: E402
+import subprocess  # noqa: E402
+
+
+class LocalPhar(ensaio.Local):
+    """Local de verdade, só com o contêiner trocado por um diretório: _exec roda sh -c de verdade."""
+
+    def __init__(self, pasta: pathlib.Path):
+        super().__init__(pasta)
+        self.chamadas_exec: list[list[str]] = []
+        self.phar_atual = ""      # conteúdo do phar "já no contêiner" (vazio = ausente)
+        self.baixado = b""        # o que o "curl" entrega
+        self.baixou = False
+
+    def _exec(self, args, timeout=600):
+        self.chamadas_exec.append(list(args))
+        cmd = " ".join(args)
+        if "sha512sum" in cmd:
+            if not self.phar_atual:
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 0, hashlib.sha512(self.phar_atual.encode()).hexdigest() + "\n", "")
+        if "curl" in cmd:
+            self.baixou = True
+            self.phar_atual = self.baixado.decode()
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if "cli" in args and "version" in args:
+            return subprocess.CompletedProcess(args, 0, f"WP-CLI {ensaio.WPCLI_VERSAO}\n", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+
+checar(hasattr(ensaio, "WPCLI_VERSAO") and hasattr(ensaio, "WPCLI_SHA512"),
+       "o ensaio deveria declarar WPCLI_VERSAO e WPCLI_SHA512 no código (P0-3)")
+if hasattr(ensaio, "WPCLI_VERSAO") and hasattr(ensaio, "WPCLI_SHA512"):
+    checar(re.fullmatch(r"\d+\.\d+\.\d+", ensaio.WPCLI_VERSAO), f"WPCLI_VERSAO deveria ser x.y.z: {ensaio.WPCLI_VERSAO!r}")
+    checar(re.fullmatch(r"[0-9a-f]{128}", ensaio.WPCLI_SHA512), "WPCLI_SHA512 deveria ter 128 hexadecimais minúsculos")
+    checar(ensaio.WPCLI_VERSAO in ensaio.WPCLI_URL and "builds/gh-pages" not in ensaio.WPCLI_URL
+           and "releases/download/v" + ensaio.WPCLI_VERSAO in ensaio.WPCLI_URL,
+           f"a URL deveria ser a da release fixada, e não a última build: {ensaio.WPCLI_URL}")
+
+    conteudo = "#!/usr/bin/env php\n<?php /* phar de teste */"
+    with tempfile.TemporaryDirectory() as tmp:
+        # Fixa o hash do conteúdo de teste só dentro deste bloco; o valor real volta no finally.
+        sha_real, url_real = ensaio.WPCLI_SHA512, ensaio.WPCLI_URL
+        try:
+            ensaio.WPCLI_SHA512 = hashlib.sha512(conteudo.encode()).hexdigest()
+
+            # a) phar ausente: baixa o fixado, confere e devolve a versão lida do próprio WP-CLI.
+            loc = LocalPhar(pathlib.Path(tmp))
+            loc.baixado = conteudo.encode()
+            descricao = loc.preparar_wpcli()
+            checar(loc.baixou, "phar ausente deveria ser baixado")
+            checar(descricao == f"WP-CLI {ensaio.WPCLI_VERSAO}", f"preparar_wpcli deveria devolver a versão do WP-CLI: {descricao!r}")
+            checar(not any("builds/gh-pages" in " ".join(c) or ".sha512" in " ".join(c) and "http" in " ".join(c) for c in loc.chamadas_exec),
+                   "o ensaio não pode mais buscar hash nem phar da última build")
+
+            # b) phar já presente e igual ao fixado: nenhum download.
+            loc = LocalPhar(pathlib.Path(tmp))
+            loc.phar_atual = conteudo
+            loc.baixado = b"NAO-DEVERIA-BAIXAR"
+            loc.preparar_wpcli()
+            checar(not loc.baixou, "phar já conferido não deveria ser baixado de novo")
+
+            # c) phar presente, mas diferente do fixado (ex.: o de uma rodada com outra build): troca.
+            loc = LocalPhar(pathlib.Path(tmp))
+            loc.phar_atual = "um phar de outra versao"
+            loc.baixado = conteudo.encode()
+            loc.preparar_wpcli()
+            checar(loc.baixou and loc.phar_atual == conteudo, "phar diferente do fixado deveria ser substituído pelo fixado")
+
+            # d) download adulterado: recusa e NÃO deixa o arquivo adulterado no lugar de uso.
+            loc = LocalPhar(pathlib.Path(tmp))
+            loc.baixado = b"phar adulterado"
+            try:
+                loc.preparar_wpcli()
+                falhas.append("download com hash diferente do fixado deveria ser recusado")
+            except ensaio.Falha as erro:
+                checar("sha512" in str(erro), f"a recusa deveria citar o sha512: {erro}")
+            comandos = [" ".join(c) for c in loc.chamadas_exec]
+            checar(not any("mv " in c for c in comandos), "o phar adulterado não pode ser movido para o lugar de uso")
+            checar(any("rm -f" in c and ".novo" in c for c in comandos),
+                   "o arquivo baixado e recusado deveria ser apagado")
+        finally:
+            ensaio.WPCLI_SHA512, ensaio.WPCLI_URL = sha_real, url_real
+
+        # e) o lock grava a versão do WP-CLI, como já grava a do PHP, e `ambiente` fica no lock selado.
+        saida = pathlib.Path(tmp) / "lock"
+        saida.mkdir()
+        loc = FakeLocal()
+        r = executar(loc, plano_exec, inv_prod, {}, contratos_ok, saida, None, {"kadence-child"})
+        lock = json.loads((saida / "lock.json").read_text()) if (saida / "lock.json").exists() else {}
+        checar(r == 0 and lock.get("wpcli_local") == "WP-CLI FAKE-WP-CLI-3.0.1",
+               f"o lock deveria gravar a versão do WP-CLI usada no ensaio: {lock.get('wpcli_local')!r} (saída {r})")
+        checar(lock.get("php_local") == "8.5.11", f"o lock deveria manter php_local: {lock.get('php_local')!r}")
 
 if falhas:
     print("FAIL:")

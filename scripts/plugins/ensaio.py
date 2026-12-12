@@ -41,7 +41,14 @@ import urllib.error
 import urllib.request
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-PHAR_URL = "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar"
+# WP-CLI do ensaio: uma release fixada, com o sha512 dentro do código. A URL anterior seguia a última
+# build (builds/gh-pages), e o instrumento mudou sem aviso: 2.12.0 em 25/11 e 30/11, 3.0.1 (major) em
+# 09/12. O hash do código não sai do mesmo lugar que o arquivo, então um download adulterado é recusado.
+# Para trocar de versão: baixar a release de https://github.com/wp-cli/wp-cli/releases, conferir o
+# `.sha512` publicado, atualizar as três linhas e rodar este teste; a mudança aparece no PR.
+WPCLI_VERSAO = "3.0.1"
+WPCLI_SHA512 = "1483f4d6e463633adf961044b8dee3d231e74a5b44351cc37705ae42d48314262bd8f026218347211fab8b515d270f678d9665b97359de90c050403c70b6b66d"
+WPCLI_URL = f"https://github.com/wp-cli/wp-cli/releases/download/v{WPCLI_VERSAO}/wp-cli-{WPCLI_VERSAO}.phar"
 PHAR = "/tmp/wp-cli.phar"
 # No local, o fluent-smtp fica inativo de propósito: o e-mail vai ao Mailpit
 # (política de SMTP do clone). Ele é atualizado, mas não ativado.
@@ -71,15 +78,21 @@ class Local:
         return subprocess.run(["podman", "exec", self.app, *args], capture_output=True, text=True, timeout=timeout)
 
     def preparar_wpcli(self) -> str:
-        esperado = urllib.request.urlopen(PHAR_URL + ".sha512", timeout=30).read().decode().split()[0]
+        """Deixa em PHAR exatamente o WP-CLI fixado (WPCLI_VERSAO, conferido por WPCLI_SHA512) e
+        devolve a versão que ele mesmo informa. Baixa para um arquivo à parte e só põe no lugar de
+        uso depois de conferir o hash: um download adulterado nunca chega a ser executado."""
         atual = self._exec(["sh", "-c", f"sha512sum {PHAR} 2>/dev/null | cut -d' ' -f1"]).stdout.strip()
-        if atual != esperado:
-            r = self._exec(["sh", "-c", f"curl -fsSL -o {PHAR}.novo {PHAR_URL} && mv {PHAR}.novo {PHAR}"], 300)
+        if atual != WPCLI_SHA512:
+            r = self._exec(["sh", "-c", f"curl -fsSL -o {PHAR}.novo {WPCLI_URL}"], 300)
             if r.returncode != 0:
                 raise Falha(f"download do wp-cli.phar falhou: {r.stderr.strip()}")
-            atual = self._exec(["sh", "-c", f"sha512sum {PHAR} | cut -d' ' -f1"]).stdout.strip()
-        if atual != esperado:
-            raise Falha("wp-cli.phar não confere com o sha512 publicado")
+            baixado = self._exec(["sh", "-c", f"sha512sum {PHAR}.novo | cut -d' ' -f1"]).stdout.strip()
+            if baixado != WPCLI_SHA512:
+                self._exec(["sh", "-c", f"rm -f {PHAR}.novo"])
+                raise Falha(f"wp-cli.phar baixado não confere com o sha512 fixado para a versão {WPCLI_VERSAO}")
+            r = self._exec(["sh", "-c", f"mv {PHAR}.novo {PHAR}"])
+            if r.returncode != 0:
+                raise Falha(f"não foi possível pôr o wp-cli.phar no lugar: {r.stderr.strip()}")
         return self.wp("cli", "version").strip()
 
     def wp(self, *args: str, verificar: bool = True, timeout: int = 900) -> str:
@@ -491,7 +504,8 @@ def executar(local, plano: dict, inventario: dict, contratos: dict, verificar_co
     try:
         if clonar:
             relatorio.append(f"- clone: {clonar()}")
-        relatorio.append(f"- WP-CLI: {local.preparar_wpcli()}")
+        wpcli_local = local.preparar_wpcli()
+        relatorio.append(f"- WP-CLI: {wpcli_local}")
         acoes = alinhar(local, inventario, proprios)
         relatorio.append(f"- alinhamento com produção: {len(acoes)} ação(ões)")
         relatorio += [f"  - {a}" for a in acoes]
@@ -557,6 +571,7 @@ def executar(local, plano: dict, inventario: dict, contratos: dict, verificar_co
     lock = {
         "gerado_em": dt.datetime.now().isoformat(timespec="seconds"),
         "php_local": php_local,
+        "wpcli_local": wpcli_local,
         "itens": [{k: i[k] for k in ("slug", "tipo", "de", "para", "camada", "aplicacao")} for i in plano["itens"]],
         "fora": [{k: f.get(k) for k in ("slug", "de", "para", "motivo")} for f in plano["fora"]],
         "resultado": "verde",
