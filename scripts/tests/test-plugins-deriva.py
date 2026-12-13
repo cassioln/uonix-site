@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Detector de deriva (P0-1): produção não pode mudar de versão sem a esteira saber.
 
-Em 2026-12-10 o wordpress.org atualizou o WooCommerce 11.3.1 → 11.3.2 em produção, sozinho, com
-`auto_update=off` em todos os itens. O `inventario` só reprova o interruptor do painel, então a guarda
-seguiu verde e a regra de ouro ("o que vai para produção é o que foi ensaiado") deixou de valer sem aviso.
+Em 2026-12-10 o WooCommerce de produção foi de 11.3.1 para 11.3.2 sozinho (atualização automática do
+WordPress, causa não provada), com `auto_update=off` em todos os itens. O `inventario` só olhava o
+interruptor do painel, então a guarda seguiu verde e a regra de ouro ("o que vai para produção é o que foi
+ensaiado") deixou de valer sem aviso.
 
 Aqui: a versão que os ativos públicos e o `<meta generator>` expõem (alarme sem SSH, não prova), a linha de
 base do que a última aplicação deixou em produção, a comparação com o inventário lido por SSH e o

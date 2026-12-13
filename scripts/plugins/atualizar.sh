@@ -8,8 +8,8 @@
 #       Compara também a versão de cada item com o que a última aplicação deixou
 #       em produção (a linha de base, lida dos logs de aplicação e de
 #       deriva-aceita.json): "deriva: X esperado A, atual B" é bandeira (saída
-#       10). Foi assim que a atualização forçada do WooCommerce, em 2026-12-10,
-#       entrou sem ensaio. --aceitar-deriva move a linha de base para a versão
+#       10). Foi assim que o WooCommerce 11.3.1 → 11.3.2, em 2026-12-10, entrou
+#       em produção sem ensaio. --aceitar-deriva move a linha de base para a versão
 #       que produção tem agora (@sem-base adota os itens que a esteira nunca
 #       aplicou); só use depois de conferir que esse é o estado que você quer.
 #

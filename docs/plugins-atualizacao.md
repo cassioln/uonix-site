@@ -84,7 +84,7 @@ O núcleo (`wordpress`, item único da camada `nucleo`) passa pela mesma esteira
 
 Por isso, desde 2026-10-05, a atualização automática está **desligada** em todos os plugins e temas de produção. O `inventario` reprova (bandeira) se alguma voltar a ser ligada.
 
-Desligar o interruptor **não bastou**: em 2026-12-10 o wordpress.org atualizou o WooCommerce 11.3.1 → 11.3.2 em produção, sozinho, com `auto_update=off` em todos os itens (a resposta da API do wordpress.org pode marcar uma versão como atualização forçada, e isso não passa pelo interruptor do painel). Por isso o `inventario` também compara cada versão com o que a última aplicação deixou em produção: [deriva de versão](#deriva-de-versão).
+Desligar o interruptor **não bastou**: em 2026-12-10 o WooCommerce de produção foi de 11.3.1 para 11.3.2 sozinho, por uma atualização automática do próprio WordPress (o log do `fluent-smtp` registra o e-mail "Alguns plugins foram atualizados automaticamente"), com `auto_update=off` em todos os itens e sem ensaio. A causa não foi provada; a hipótese é que a resposta da API do wordpress.org marca a versão como atualização forçada, e isso não passa pelo interruptor do painel. Por isso o `inventario` não confia no interruptor e também compara cada versão com o que a última aplicação deixou em produção: [deriva de versão](#deriva-de-versão).
 
 ## Inventário de produção (só leitura)
 

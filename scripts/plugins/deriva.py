@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Deriva de versão em produção (P0-1): a produção não pode mudar de versão sem a esteira saber.
 
-Em 2026-12-10 o wordpress.org atualizou o WooCommerce 11.3.1 → 11.3.2 em produção, sozinho, com
-`auto_update=off` em todos os itens. O `inventario` só reprovava o interruptor do painel, então a guarda
-seguiu verde e a regra de ouro ("o que vai para produção é o que foi ensaiado") deixou de valer sem aviso.
+Em 2026-12-10 o WooCommerce de produção foi de 11.3.1 para 11.3.2 sozinho (atualização automática do
+WordPress, causa não provada), com `auto_update=off` em todos os itens. O `inventario` só olhava o
+interruptor do painel, então a guarda seguiu verde e a regra de ouro ("o que vai para produção é o que foi
+ensaiado") deixou de valer sem aviso.
 
 A LINHA DE BASE é o que a esteira sabe que está em produção, por item:
 - o que a última aplicação deixou (as linhas `@@VERSAO` do bloco final do log do job, lidas por
