@@ -39,11 +39,13 @@ SITE_PADRAO = "https://uonix.com.br"
 PAGINAS = ("/", "/cotacao/")
 LIMITE_BYTES = 3_000_000
 
-_NUM = r"\d+(?:\.\d+){1,3}"
-_VERSAO = re.compile(rf"^{_NUM}$")
+# `[0-9]` e `\Z`: `\d` casa dígito de qualquer escrita em Unicode (٣.١٠.١١) e `$` casa antes de um `\n` no fim. O texto do site é
+# dado não confiável, e a versão que o WP-CLI imprime é ASCII.
+_NUM = r"[0-9]+(?:\.[0-9]+){1,3}"
+_VERSAO = re.compile(rf"^{_NUM}\Z")
 # O WooCommerce publica o `?ver=` em quatro formatos: `11.3.2`, `wc-11.3.2`, `2.7.0-wc.11.3.2` (biblioteca de
 # terceiro, com a versão dele na frente) e hash. Só os três primeiros dizem a versão do plugin.
-_VERSAO_WOO = (re.compile(rf"^(?:wc-)?({_NUM})$"), re.compile(rf"^{_NUM}-wc\.({_NUM})$"))
+_VERSAO_WOO = (re.compile(rf"^(?:wc-)?({_NUM})\Z"), re.compile(rf"^{_NUM}-wc\.({_NUM})\Z"))
 
 _ABRE_TAG = re.compile(r"<(link|script|meta)\b", re.I)
 _ATRIBUTO_URL = re.compile(r"""\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I)
@@ -63,8 +65,8 @@ class LeituraPublicaFalhou(Exception):
 
 
 GENERATORS = (
-    (re.compile(rf"^WordPress ({_NUM})$"), "nucleo:wordpress"),
-    (re.compile(rf"^Site Kit by Google ({_NUM})$"), "plugin:google-site-kit"),
+    (re.compile(rf"^WordPress ({_NUM})\Z"), "nucleo:wordpress"),
+    (re.compile(rf"^Site Kit by Google ({_NUM})\Z"), "plugin:google-site-kit"),
 )
 
 

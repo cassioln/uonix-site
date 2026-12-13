@@ -28,10 +28,11 @@ import re
 import sys
 
 LINHA = re.compile(r"^([0-9a-f]{64})  (\S.*)$")
-HEX64 = re.compile(r"^[0-9a-f]{64}$")
-VERSAO = re.compile(r"^[0-9][0-9A-Za-z.+_~-]*$")
-# Sem quebra de linha, tabulação nem controle: o texto do banco vira parte do lock e do relatório.
-TEXTO_SEGURO = re.compile(r"^[ -~]{1,120}$")
+# `\Z` e não `$`: o `$` casa antes de um `\n` no fim, e o texto do banco vira parte do lock e do relatório.
+HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
+VERSAO = re.compile(r"^[0-9][0-9A-Za-z.+_~-]*\Z")
+# Sem quebra de linha, tabulação nem controle.
+TEXTO_SEGURO = re.compile(r"^[ -~]{1,120}\Z")
 LIMITE_LISTA = 20
 LIMITE_RELATORIO = 5
 

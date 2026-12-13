@@ -129,6 +129,11 @@ def main(argv: list[str]) -> int:
     except (OSError, ValueError) as erro:
         print(f"ERRO: entrada ou política ilegível: {erro}")
         return 2
+    try:
+        deriva.validar_inventario(inventario)
+    except deriva.DerivaInvalida as erro:
+        print(f"ERRO: {erro}")
+        return 2
     if not isinstance(inventario.get("plugins"), list) or not inventario["plugins"]:
         print("ERRO: inventário sem lista de plugins; a leitura de produção falhou?")
         return 2

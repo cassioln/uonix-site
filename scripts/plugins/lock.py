@@ -37,10 +37,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from ensaio import EXCECOES_ATIVACAO  # noqa: E402
 from fidelidade import formato_invalido  # noqa: E402
 
-SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
 # Versão sem espaço nem quebra de linha: a lista do job é "slug de para camada"
 # separada por espaço, e um espaço em `para` deslocaria a camada.
-VERSAO = re.compile(r"^[0-9][0-9A-Za-z.+_-]*$")
+VERSAO = re.compile(r"^[0-9][0-9A-Za-z.+_-]*\Z")
 APLICACOES = {"lote", "um_por_vez"}
 TIPOS = {"plugin", "tema", "nucleo"}
 

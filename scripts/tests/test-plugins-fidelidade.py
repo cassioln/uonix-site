@@ -165,6 +165,18 @@ for ruim in ("", "nao-json", '{"php":"8.5.13"}', '{"php":"","wp_cli":"3.0.1","db
         falhas.append(f"ambiente ruim deveria ser recusado: {ruim!r}")
     except fidelidade.FidelidadeInvalida:
         pass
+# `$` casa antes de um \n no fim: o comentário do código promete "sem quebra de linha", e o texto do banco entra no lock selado
+for campo, ruim in (("db", "x\n"), ("db", "10.6.1-MariaDB\n"), ("php", "8.5.13\n"), ("wp_cli", "3.0.1\n")):
+    amb = dict(AMB_PROD, **{campo: ruim})
+    try:
+        fidelidade.ler_ambiente(json.dumps(amb))
+        falhas.append(f"ambiente com \\n no fim de {campo} deveria ser recusado: {amb}")
+    except fidelidade.FidelidadeInvalida:
+        pass
+SHA_OK = "a" * 64
+checar(fidelidade.formato_invalido({"codigo_confere": True, "manifesto_sha256": SHA_OK}) is None, "fidelidade bem formada deveria passar")
+checar(fidelidade.formato_invalido({"codigo_confere": True, "manifesto_sha256": SHA_OK + "\n"}) is not None,
+       "manifesto_sha256 com \\n no fim não é um sha256 e o lock malformado tem de ser recusado")
 checar(fidelidade.comparar_ambiente(AMB, AMB_PROD) == [], "só o patch (8.5.12 x 8.5.13) não é divergência")
 dif = fidelidade.comparar_ambiente({"php": "8.4.1", "wp_cli": "2.12.0", "db": "10.6.1-MariaDB"}, AMB_PROD)
 checar([x["item"] for x in dif] == ["php", "wp_cli", "db"], f"série diferente deveria divergir nos três: {dif}")

@@ -172,11 +172,24 @@ checar(so(js("woocommerce", "f5cc68841eac09027e67") + js("woocommerce", "11.3.2"
        "o hash dos blocos do WooCommerce deve ser ignorado quando há outro ativo com a versão")
 checar(so(js("woocommerce", "f5cc68841eac09027e67")) == {}, "só hash, sem versão: nada a dizer")
 
+# `\d` casa dígito de qualquer escrita em Unicode (٣.١٠.١١): a versão que o site publica e a do WP-CLI são ASCII, e o texto
+# do site é dado não confiável, então um número escrito em outra escrita não vira versão (nem "igual" a uma de verdade).
+checar(so(js("megamenu", "٣.١٠.١١")) == {}, "dígitos árabes no ?ver= não são versão")
+checar(so('<meta name="generator" content="WordPress ٧.١.٥" />') == {}, "dígitos árabes no generator não são versão")
+checar(so(js("woocommerce", "wc-١١.٣.٢")) == {} and so(js("woocommerce", "2.7.0-wc.١١.٣.٢")) == {}, "dígitos árabes no ?ver= do WooCommerce não são versão")
+# o fim de linha na versão do ativo: o `$` deixaria passar "3.10.11\n" (um valor assim nem chega pela URL, mas o contrato é da regex)
+checar(versao_publica._versao_do_ativo("megamenu", "plugins", "3.10.11\n") is None, "versão com \\n no fim não é versão")
+checar(versao_publica._versao_do_ativo("woocommerce", "plugins", "wc-11.3.2\n") is None, "versão do WooCommerce com \\n no fim não é versão")
+
 # <meta generator>: núcleo e Site Kit; atributos em qualquer ordem e qualquer aspas
 checar(so('<meta name="generator" content="WordPress 7.1.5" />') == {"nucleo:wordpress": "7.1.5"}, "generator do WordPress")
 checar(so("<meta content='WordPress 7.1.5' name='generator'>") == {"nucleo:wordpress": "7.1.5"}, "generator com atributos invertidos e aspas simples")
 checar(so('<meta name="generator" content="Site Kit by Google 1.193.0" />') == {"plugin:google-site-kit": "1.193.0"}, "generator do Site Kit")
 checar(so('<meta name="generator" content="Elementor 3.1.0" />') == {}, "generator de outro produto não é sinal")
+# o espaço e a quebra de linha AO REDOR do texto do generator não atrapalham (o `.strip()` é deliberado); no meio, atrapalham
+checar(so('<meta name="generator" content=" WordPress 7.1.5\n" />') == {"nucleo:wordpress": "7.1.5"}, "espaço e \\n ao redor do generator são tolerados")
+checar(so('<meta name="generator" content=" Site Kit by Google 1.193.0\n" />') == {"plugin:google-site-kit": "1.193.0"}, "idem para o Site Kit")
+checar(so('<meta name="generator" content="WordPress\n7.1.5" />') == {}, "quebra de linha no meio do generator não é versão")
 # Versão que não é limpa (pré-lançamento, texto depois, componentes demais) não vira sinal: o WP-CLI diria "7.2-beta1" e
 # lemos "7.2" por engano se o final não fosse exigido.
 for gen in ("WordPress 7.2-beta1", "WordPress 7.1.5 beta", "WordPress 7.1.5-alpha", "WordPress 7.1.5.2.3.4", "Site Kit by Google 1.193.0-rc1"):
@@ -251,7 +264,15 @@ class Servidor:
                 self.end_headers()
                 self.wfile.write(corpo)
 
-            do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = do_OPTIONS = do_PATCH = responder
+            def tratar(self):
+                # O teste do tempo limite faz o cliente desistir ANTES de o servidor responder, de propósito: escrever numa conexão
+                # que o cliente fechou é o esperado, não é erro, e o `socketserver` imprimiria um traceback no meio da saída.
+                try:
+                    self.responder()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = do_OPTIONS = do_PATCH = tratar
 
             def log_message(self, *a):
                 pass
@@ -688,6 +709,127 @@ with tempfile.TemporaryDirectory() as tmp:
            f"nome que não é slug não entra na comparação: {cmp_e}")
     checar("novo" not in texto and "falso" not in texto and "Mixed" not in texto, f"o relatório não imprime nome fora do padrão: {texto}")
 
+# --- com UMA deriva e nenhum item conferindo, algo foi comparado: o aviso de "nada comparado" seria falso ---
+BASE_UM = {"itens": {"woocommerce": {"versao": "11.3.1", "origem": "aplicação plugins-20261126-011733", "quando": AGORA}},
+           "aplicacoes": 1, "aceites": 0, "avisos": []}
+INV_UM = {"plugins": [{"name": "woocommerce", "status": "active", "version": "11.3.2", "update": "none", "update_version": "", "auto_update": "off"}]}
+cmp_um = deriva.comparar_inventario(BASE_UM, INV_UM, POLITICA)
+texto_um = "\n".join(deriva.linhas_inventario(cmp_um, BASE_UM))
+checar(cmp_um["conferidos"] == 0 and len(cmp_um["derivas"]) == 1 and "nada foi comparado" not in texto_um and "nenhuma aplicação nem aceite" not in texto_um,
+       f"uma deriva e zero conferidos: a deriva é a comparação, e o aviso de nada comparado ficaria falso: {texto_um}")
+# e o contrário: base com itens, inventário sem nenhum deles em comum: nada foi comparado, e o relatório diz isso (e não "base vazia")
+cmp_nada = deriva.comparar_inventario(BASE_UM, {"plugins": [{"name": "pods", "status": "active", "version": "3.3.1"}]}, POLITICA)
+texto_nada = "\n".join(deriva.linhas_inventario(cmp_nada, BASE_UM))
+checar("AVISO: nada foi comparado" in texto_nada and "nenhuma aplicação nem aceite" not in texto_nada, f"base sem item em comum: nada foi comparado: {texto_nada}")
+
+# --- `$` casa antes de um \n no fim: o slug e a versão que vêm de produção (e o que é gravado no arquivo de aceites) não podem
+#     terminar em quebra de linha, nem passar pelas regex como se estivessem limpos ---
+with tempfile.TemporaryDirectory() as tmp:
+    S = montar_saidas(tmp)
+    base = deriva.carregar_base(S)
+    inv_nl = json.loads(json.dumps(INV_PROD))
+    inv_nl["plugins"][0]["version"] = "11.3.2\n"                       # woocommerce, com \n no fim
+    cmp_nl = deriva.comparar_inventario(base, inv_nl, POLITICA)
+    woo = [d for d in cmp_nl["derivas"] if d["slug"] == "woocommerce"]
+    checar(len(woo) == 1 and "\n" not in woo[0]["atual"], f"versão com \\n no fim sai numa linha só: {woo}")
+    try:
+        deriva.aceitar(S, inv_nl, POLITICA, ["woocommerce"], AGORA)
+        falhas.append("versão com \\n no fim não pode ser aceita: iria para o arquivo de aceites")
+    except deriva.DerivaInvalida:
+        pass
+    checar(not (S / ACEITES_NOME).exists(), "a recusa não grava nada")
+    for slug_nl in ("woocommerce\n", "pods\n"):
+        try:
+            deriva.aceitar(S, INV_PROD, POLITICA, [slug_nl], AGORA)
+            falhas.append(f"slug {slug_nl!r} com \\n no fim deveria ser recusado")
+        except deriva.DerivaInvalida:
+            pass
+    nome_nl = json.loads(json.dumps(INV_PROD))
+    nome_nl["plugins"].append({"name": "novo-item\n", "status": "active", "version": "1.0", "update": "none", "update_version": "", "auto_update": "off"})
+    msgs = deriva.aceitar(S, nome_nl, POLITICA, ["@sem-base"], AGORA)
+    checar("novo-item" not in (S / ACEITES_NOME).read_text() and any("nome inválido" in m for m in msgs),
+           f"nome com \\n no fim não é adotado pelo @sem-base: {msgs}")
+    # um aceite gravado à mão com \n no fim da versão ou do slug não vale
+    (S / ACEITES_NOME).write_text(json.dumps({"aceites": {"woocommerce": {"versao": "11.3.2\n", "aceito_em": "2026-12-12T21:00:00Z"},
+                                                         "pods\n": {"versao": "3.3.1", "aceito_em": "2026-12-12T21:00:00Z"}}}))
+    b = deriva.carregar_base(S)
+    checar(b["itens"]["woocommerce"]["versao"] == "11.3.1" and "pods\n" not in b["itens"] and len(b["avisos"]) == 2,
+           f"aceite com \\n no fim é ignorado, com aviso: {b['itens'].get('woocommerce')} {b['avisos']}")
+
+# --- inventário malformado (formato inesperado do WP-CLI ou JSON editado): erro claro e saída 2, nunca traceback (que sai 1,
+#     fora do contrato 0/10/2) e nunca "nenhuma deriva": silêncio não é verde ---
+ESTRUTURAIS = {
+    "item que não é objeto": {"plugins": ["pods"]},
+    "lista que é objeto": {"plugins": {"pods": 1}},
+    "lista que é objeto vazio": {"plugins": {}},
+    "lista que é nulo": {"plugins": None},
+    "lista que é número": {"plugins": 5},
+    "nome numérico": {"plugins": [{"name": 5, "status": "active", "version": "1.0"}]},
+    "nome nulo": {"plugins": [{"name": None, "status": "active", "version": "1.0"}]},
+    "estado em lista": {"plugins": [{"name": "pods", "status": ["active"], "version": "1.0"}]},
+    "estado em objeto": {"plugins": [{"name": "pods", "status": {"a": 1}, "version": "1.0"}]},
+    "estado numérico": {"plugins": [{"name": "pods", "status": 5, "version": "1.0"}]},
+    "temas que não é lista": {"plugins": [], "temas": "kadence"},
+    "inventário que não é objeto": ["pods"],
+}
+DE_VERSAO = {
+    "versão numérica": {"plugins": [{"name": "pods", "status": "active", "version": 3}]},
+    "versão nula": {"plugins": [{"name": "pods", "status": "active", "version": None}]},
+    "versão lista": {"plugins": [{"name": "pods", "status": "active", "version": ["3"]}]},
+}
+with tempfile.TemporaryDirectory() as tmp:
+    S = montar_saidas(tmp)
+    base = deriva.carregar_base(S)
+    for nome, inv in ESTRUTURAIS.items():
+        for fn, chamada in (("comparar_inventario", lambda i=inv: deriva.comparar_inventario(base, i, POLITICA)),
+                            ("aceitar @sem-base", lambda i=inv: deriva.aceitar(S, i, POLITICA, ["@sem-base"], AGORA)),
+                            ("aceitar pods", lambda i=inv: deriva.aceitar(S, i, POLITICA, ["pods"], AGORA)),
+                            ("validar_inventario", lambda i=inv: deriva.validar_inventario(i))):
+            try:
+                chamada()
+                falhas.append(f"{fn} com {nome} deveria levantar DerivaInvalida (e não devolver 'nenhuma deriva')")
+            except deriva.DerivaInvalida as erro:
+                checar("malformado" in str(erro), f"{fn} com {nome}: a mensagem deveria dizer que o inventário está malformado: {erro}")
+            except Exception as erro:  # noqa: BLE001
+                falhas.append(f"{fn} com {nome} levantou {type(erro).__name__} em vez de DerivaInvalida: {erro}")
+    for nome, inv in DE_VERSAO.items():
+        try:
+            deriva.validar_inventario(inv)
+            r = deriva.comparar_inventario(base, inv, POLITICA)
+            checar(r["derivas"] == [], f"{nome}: versão que não é texto é leitura incompleta, não deriva: {r}")
+            msgs = deriva.aceitar(S, inv, POLITICA, ["@sem-base"], AGORA)
+            checar(any(m.startswith("pods: versão lida ilegível") for m in msgs), f"{nome}: @sem-base pula o item e diz por quê: {msgs}")
+        except Exception as erro:  # noqa: BLE001
+            falhas.append(f"{nome} levantou {type(erro).__name__}: {erro}")
+        try:
+            deriva.aceitar(S, inv, POLITICA, ["pods"], AGORA)
+            falhas.append(f"{nome}: aceitar pods pelo nome, com versão que não é texto, deveria ser recusado")
+        except deriva.DerivaInvalida:
+            pass
+        except Exception as erro:  # noqa: BLE001
+            falhas.append(f"{nome}: aceitar pods levantou {type(erro).__name__} em vez de DerivaInvalida: {erro}")
+    checar(not (S / ACEITES_NOME).exists(), "inventário malformado ou com versão ilegível não grava aceite")
+    # inventário bem formado (e o vazio) passam
+    deriva.validar_inventario(INV_PROD)
+    deriva.validar_inventario({"plugins": [], "temas": [], "nucleo": []})
+    deriva.validar_inventario({"plugins": []})
+
+# o contrato de saída do script: 2 com mensagem, nunca traceback (que sai 1)
+INVENTARIO_PY = RAIZ / "scripts" / "plugins" / "inventario.py"
+with tempfile.TemporaryDirectory() as tmp:
+    S = montar_saidas(tmp)
+    arq = pathlib.Path(tmp) / "inv.json"
+    for nome, inv in ESTRUTURAIS.items():
+        arq.write_text(json.dumps(inv))
+        r = subprocess.run([sys.executable, "-I", str(INVENTARIO_PY), "--entrada", str(arq), "--saidas", str(S)], capture_output=True, text=True, timeout=60)
+        checar(r.returncode == 2 and "Traceback" not in r.stderr + r.stdout and "ERRO" in r.stdout,
+               f"inventario.py com {nome} deveria sair 2 com ERRO, sem traceback (rc={r.returncode}): {(r.stdout + r.stderr)[-300:]}")
+    # e o inventário bem formado continua saindo como antes: com o incidente de 10/12 (WooCommerce 11.3.2 contra 11.3.1), 10
+    arq.write_text(json.dumps(INV_PROD))
+    r = subprocess.run([sys.executable, "-I", str(INVENTARIO_PY), "--entrada", str(arq), "--saidas", str(S)], capture_output=True, text=True, timeout=60)
+    checar(r.returncode == 10 and "deriva: plugin woocommerce esperado 11.3.1, atual 11.3.2" in r.stdout,
+           f"inventário bem formado continua saindo 10 com a deriva nomeada (rc={r.returncode}): {(r.stdout + r.stderr)[-300:]}")
+
 # --- no empate exato de data, o aceite (uma decisão humana) vence a aplicação ---
 with tempfile.TemporaryDirectory() as tmp:
     S = pathlib.Path(tmp)
@@ -839,7 +981,18 @@ with tempfile.TemporaryDirectory() as tmp:
     checar("aceitar-deriva=woocommerce" in r.stdout.split("## Bandeiras")[0], f"a seção da deriva diz como aceitar: {r.stdout[-500:]}")
     # o relatório de pendências segue igual
     checar("## critica" in r.stdout and "## Bandeiras" in r.stdout, "o relatório de pendências deveria continuar")
-    checar("nenhuma aplicação nem aceite" not in r.stdout, f"com aplicações lidas, o aviso de base vazia não pode aparecer: {r.stdout[-600:]}")
+    checar("nenhuma aplicação nem aceite" not in r.stdout and "nada foi comparado" not in r.stdout,
+           f"com base e itens comparados, nenhum dos dois avisos pode aparecer: {r.stdout[-600:]}")
+    # a base existe, mas o inventário não traz nenhuma versão legível: nada foi comparado, e "nenhuma deriva" não pode soar a saúde
+    sem_versao = inv_real()
+    for lista in ("plugins", "temas", "nucleo"):
+        for item in sem_versao[lista]:
+            item["version"] = ""
+    arq_sv = pathlib.Path(tmp) / "inv-sem-versao.json"
+    arq_sv.write_text(json.dumps(sem_versao))
+    r_sv = inventario_sh(S, arq_sv)
+    checar("AVISO: nada foi comparado" in r_sv.stdout and "nenhuma aplicação nem aceite" not in r_sv.stdout,
+           f"base existente e nenhum item com versão legível: o relatório diz que nada foi comparado: {r_sv.stdout[-500:]}")
     # só aceites (nenhuma aplicação) também é uma base: o aviso de base vazia é para quando não há nem uma coisa nem outra
     so_aceites = {"itens": {"woocommerce": {"versao": "11.3.2", "origem": "aceite de 2026-12-12", "quando": AGORA}}, "aplicacoes": 0, "aceites": 1, "avisos": []}
     checar("nenhuma aplicação nem aceite" not in "\n".join(deriva.linhas_inventario({"derivas": [], "sem_base": [], "conferidos": 1}, so_aceites)),
@@ -880,6 +1033,8 @@ with tempfile.TemporaryDirectory() as tmp:
     arq.write_text(json.dumps(inv_real(woocommerce="11.3.1")))
     r = inventario_sh(S, arq)
     checar(r.returncode == 0 and "deriva: " not in r.stdout and "Deriva de versão — 0" in r.stdout, f"sem deriva, sai 0 (rc={r.returncode}): {r.stdout[-400:]}")
+    checar("nada foi comparado" not in r.stdout and "nenhuma aplicação nem aceite" not in r.stdout,
+           f"com base e itens conferindo, o relatório não pode dizer que nada foi comparado: {r.stdout[-500:]}")
     # inventário SEM nenhuma aplicação anterior (checkout novo): sem base, sem deriva, sem bandeira falsa
     vazio = pathlib.Path(tmp) / "vazio"
     vazio.mkdir()

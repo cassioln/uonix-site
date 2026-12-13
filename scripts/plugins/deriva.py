@@ -39,9 +39,10 @@ POLITICA_PADRAO = RAIZ / "ops" / "plugins" / "politica.json"
 ACEITES = "deriva-aceita.json"
 LIMITE_LOG = 2_000_000
 IGNORADOS = {"must-use", "dropin"}
-SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+# `\Z` e não `$`: o `$` casa antes de um `\n` no fim, e o nome e a versão vêm de produção (terceiro) e vão para um arquivo.
+SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
 SEM_BASE = "@sem-base"
-VERSAO = re.compile(r"^[0-9][0-9A-Za-z.+_-]*$")
+VERSAO = re.compile(r"^[0-9][0-9A-Za-z.+_-]*\Z")
 _LOG = re.compile(r"^aplicar-plugins-(\d{8}-\d{6})\.log$")
 _STATUS = re.compile(r"^@@STATUS=\d+$", re.M)
 _FORMATO_HORA = "%Y-%m-%dT%H:%M:%SZ"
@@ -125,15 +126,36 @@ def carregar_base(saidas: pathlib.Path, limite_log: int = LIMITE_LOG) -> dict:
     return {"itens": itens, "aplicacoes": aplicacoes, "aceites": len(aceites), "avisos": avisos}
 
 
+def validar_inventario(inventario) -> None:
+    """Recusa, com mensagem, o inventário que não tem o formato que o `ler_saida.py` grava. Um traceback sairia 1, fora do
+    contrato 0/10/2, e "nenhuma deriva" seria uma resposta falsa para uma leitura que não foi entendida."""
+    if not isinstance(inventario, dict):
+        raise DerivaInvalida("inventário malformado: não é um objeto")
+    for chave, _ in TIPOS:
+        itens = inventario.get(chave, [])
+        if not isinstance(itens, list):
+            raise DerivaInvalida(f"inventário malformado: '{chave}' não é uma lista")
+        for item in itens:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not isinstance(item.get("status", ""), str):
+                raise DerivaInvalida(f"inventário malformado: item de '{chave}' sem nome ou estado em texto")
+
+
+def _versao_lida(item: dict) -> str:
+    """A versão do item, ou "" quando não é texto: leitura incompleta, que nunca vira deriva nem é adotada."""
+    versao = item.get("version", "")
+    return versao if isinstance(versao, str) else ""
+
+
 def comparar_inventario(base: dict, inventario: dict, politica: dict) -> dict:
     """Compara o inventário lido por SSH (a prova) com a linha de base."""
+    validar_inventario(inventario)
     derivas: list[dict] = []
     sem_base: set[str] = set()
     conferidos = 0
     for chave, tipo in TIPOS:
         classificados = politica.get(chave, {})
         for item in inventario.get(chave, []):
-            nome, status, atual = item.get("name", ""), item.get("status", ""), item.get("version", "")
+            nome, status, atual = item["name"], item.get("status", ""), _versao_lida(item)
             if status in IGNORADOS or not nome or not atual or not SLUG.match(nome):
                 continue
             if classificados.get(nome, {}).get("camada") == "propria":
@@ -167,11 +189,12 @@ def aceitar(saidas: pathlib.Path, inventario: dict, politica: dict, slugs: list[
 
     Tudo ou nada: se um item não vale, nada é gravado. Devolve uma linha por item, para o relatório."""
     saidas = pathlib.Path(saidas)
+    validar_inventario(inventario)
     atuais: dict[str, tuple[str, str, str]] = {}
     for chave, tipo in TIPOS:
         for item in inventario.get(chave, []):
-            if item.get("status") not in IGNORADOS and item.get("name"):
-                atuais[item["name"]] = (chave, tipo, item.get("version", ""))
+            if item.get("status") not in IGNORADOS and item["name"]:
+                atuais[item["name"]] = (chave, tipo, _versao_lida(item))
     adotar_sem_base = SEM_BASE in slugs
     slugs = [s for s in slugs if s != SEM_BASE]
     if not slugs and not adotar_sem_base:
@@ -298,6 +321,10 @@ def linhas_inventario(resultado: dict, base: dict) -> list[str]:
         linhas.append(f"  Para adotar a versão de hoje como linha de base: atualizar.sh inventario --aceitar-deriva={SEM_BASE}")
     if not base["aplicacoes"] and not base["aceites"]:
         linhas.append("- AVISO: nenhuma aplicação nem aceite encontrado; nenhuma deriva pode ser acusada sem linha de base")
+    elif not resultado["conferidos"] and not resultado["derivas"]:
+        # Silêncio não é verde: com base, mas sem nenhum item que tenha versão legível e base ao mesmo tempo, "nenhuma" não é saúde.
+        linhas.append("- AVISO: nada foi comparado: nenhum item do inventário tem versão legível e linha de base ao mesmo tempo "
+                      "(inventário de outro lugar? leitura incompleta?)")
     linhas.extend(f"- AVISO: {a}" for a in base["avisos"])
     return linhas
 
