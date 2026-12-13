@@ -1,10 +1,24 @@
 #!/usr/bin/env bash
 # Esteira de atualização de plugins (#393).
 #
-#   atualizar.sh inventario [--entrada=ARQ]
+#   atualizar.sh inventario [--entrada=ARQ] [--aceitar-deriva=a,b | --aceitar-deriva=@sem-base]
 #       Lê de produção, numa única conexão SSH, os plugins e temas com versão,
 #       atualização disponível e atualização automática, e classifica pela
 #       política. Com --entrada, usa um JSON já salvo e não conecta.
+#       Compara também a versão de cada item com o que a última aplicação deixou
+#       em produção (a linha de base, lida dos logs de aplicação e de
+#       deriva-aceita.json): "deriva: X esperado A, atual B" é bandeira (saída
+#       10). Foi assim que o WooCommerce 11.3.1 → 11.3.2, em 2026-12-10, entrou
+#       em produção sem ensaio. --aceitar-deriva move a linha de base para a versão
+#       que produção tem agora (@sem-base adota os itens que a esteira nunca
+#       aplicou); só use depois de conferir que esse é o estado que você quer.
+#
+#   atualizar.sh deriva-publica
+#       Alarme sem SSH e sem janela: lê duas páginas públicas do site e compara
+#       a versão que os ativos (?ver=) e o <meta generator> mostram com a linha
+#       de base. Cobre só parte dos itens e NÃO é prova: confirme com o
+#       inventário. Saída 0 sem alarme, 10 com alarme, 2 se não conseguiu ler ou
+#       se nada foi comparado (silêncio não é verde: o relatório diz o motivo).
 #
 #   atualizar.sh contratos [--plugins-dir=DIR] [--temas-dir=DIR] [SLUG ...]
 #       Verifica os contratos contra o fonte instalado. O padrão é o ambiente
@@ -17,10 +31,16 @@
 #       atualização na ordem do plano com smoke e contratos a cada etapa.
 #       Grava o lock só quando tudo fica verde. Saída 0, 20 ou 30.
 #       Muta SOMENTE o ambiente local; produção é só lida.
+#       O WP-CLI do ensaio é de uma release fixada no código (versão e sha512).
+#       O lock registra o WP-CLI usado e a fidelidade com produção: o código
+#       gerenciado (tema filho e mu-plugins) que o contêiner serviu, comparado
+#       ao que produção tinha no inventário, e o ambiente (PHP, WP-CLI, banco).
 #
 #   atualizar.sh aplicar-producao --lock=ARQ --confirmacao='ATUALIZAR PROD <sha12>'
 #       Aplica em PRODUÇÃO as versões exatas de um lock verde do ensaio:
-#       valida o lock, sonda a janela SSH, faz backup do banco, envia o job
+#       valida o lock, sonda a janela SSH (na mesma conexão lê o código
+#       gerenciado de produção, que tem de ser o que o ensaio exercitou; se
+#       não for, recusa antes do backup), faz backup do banco, envia o job
 #       (remoto-aplicar.sh) e o executa desacoplado da conexão, e roda o smoke
 #       de produção. Saída 0 aplicado; 20 parou, restaurou e o site ficou
 #       verde; 30 recusado sem alterar nada; 40 job sem fim conhecido (conexão
@@ -95,24 +115,55 @@ com_vigia() {
   return "$status"
 }
 
-ler_producao() {
-  local destino="$1"
-  carregar_env
-  : "${LOCAWEB_DOCUMENT_ROOT:?Defina LOCAWEB_DOCUMENT_ROOT (rode do checkout principal, que tem o .env)}"
+# O comando que roda em produção na leitura do inventário. Uma conexão só: plugins, temas, núcleo, o
+# ambiente (PHP, WP-CLI e banco) e o manifesto do código gerenciado (P0-2). O manifesto é a lista
+# `<sha256>  <caminho>` de themes/kadence-child e mu-plugins; quem filtra o escopo é fidelidade.py, que
+# usa o mesmo critério do bundle de deploy. O total vem DEPOIS da última linha: se a conexão cortar no
+# meio, o total não bate (ou nem chega) e o manifesto é descartado, sem derrubar o inventário.
+# Separado de ler_producao para o teste executar este texto de verdade.
+montar_comando_leitura() {
+  : "${LOCAWEB_DOCUMENT_ROOT:?Defina LOCAWEB_DOCUMENT_ROOT}"
   : "${LOCAWEB_PHP_BIN:?Defina LOCAWEB_PHP_BIN}"
   : "${LOCAWEB_WP_BIN:?Defina LOCAWEB_WP_BIN}"
-
-  local wp campos remoto bruto
+  local wp campos eval_ambiente
   wp="$(printf '%q -d disable_functions= %q --path=%q' "$LOCAWEB_PHP_BIN" "$LOCAWEB_WP_BIN" "$LOCAWEB_DOCUMENT_ROOT")"
   campos='name,status,version,update,update_version,auto_update'
-  remoto="cd $(printf '%q' "$LOCAWEB_DOCUMENT_ROOT") || exit 1
+  # O mesmo PHP que o ensaio roda no contêiner (fidelidade.EVAL_AMBIENTE; o teste confere que o comando
+  # contém exatamente esse texto): a comparação só vale se os dois lados medem a mesma coisa.
+  # $GLOBALS é do PHP e tem de chegar literal, então as aspas simples são de propósito.
+  # shellcheck disable=SC2016
+  eval_ambiente='echo json_encode(array("php" => PHP_VERSION, "wp_cli" => defined("WP_CLI_VERSION") ? WP_CLI_VERSION : "", "db" => $GLOBALS["wpdb"]->db_server_info()));'
+  # O printf com quebra de linha antes do marcador é necessário: o WP-CLI imprime o JSON sem quebra
+  # final, e o marcador grudaria na última linha.
+  printf '%s\n' "cd $(printf '%q' "$LOCAWEB_DOCUMENT_ROOT") || exit 1
 echo '@@PLUGINS'; ${wp} plugin list --fields=${campos} --format=json 2>/dev/null || exit 3
 printf '\n@@TEMAS\n'; ${wp} theme list --fields=${campos} --format=json 2>/dev/null || exit 3
 printf '\n@@NUCLEO_VERSAO\n'; ${wp} core version 2>/dev/null || true
 printf '\n@@NUCLEO_ATUALIZACOES\n'; ${wp} core check-update --format=json 2>/dev/null || true
+printf '\n@@AMBIENTE\n'; ${wp} eval '${eval_ambiente}' 2>/dev/null || true
+printf '\n'; $(comando_manifesto)
 printf '\n@@FIM\n'"
-  # O printf com quebra de linha antes do marcador é necessário: o WP-CLI
-  # imprime o JSON sem quebra final, e o marcador grudaria na última linha.
+}
+
+# O manifesto do código gerenciado, para o servidor (P0-2). SOMENTE LEITURA: nada é gravado em produção,
+# nem arquivo temporário; o total sai do próprio pipe, pelo awk (NR). POSIX puro: não sei qual shell a
+# hospedagem usa para `ssh host 'comando'`, e o dash do CI e o bash em modo POSIX recusam `<(...)`. Um
+# sha256sum por lote de arquivos (find -exec ... +), e não um por arquivo. O total é impresso DEPOIS da
+# lista: se a conexão cortar no meio, ele não chega ou não bate. O `|| true` não deixa uma falha aqui
+# derrubar o inventário (quem decide é ler_saida.py).
+comando_manifesto() {
+  local base
+  base="$(printf '%q' "$LOCAWEB_DOCUMENT_ROOT/wp-content")"
+  cat <<EOF
+( cd ${base} 2>/dev/null && { echo '@@MANIFESTO'; find themes/kadence-child mu-plugins -type f -exec sha256sum {} + 2>/dev/null | LC_ALL=C sort -k2 | awk '{ print } END { print "@@MANIFESTO_TOTAL"; print NR }'; }; ) || true
+EOF
+}
+
+ler_producao() {
+  local destino="$1"
+  carregar_env
+  local remoto bruto
+  remoto="$(montar_comando_leitura)" || return 1
 
   # Primeiro plano, sem retry: uma leitura, uma conexão (a Locaweb bloqueia
   # rajadas de conexões curtas), com limite de tempo real (com_vigia).
@@ -131,13 +182,20 @@ printf '\n@@FIM\n'"
 }
 
 cmd_inventario() {
-  local entrada=""
+  local entrada="" aceitar="" tem_aceitar=0
   for arg in "$@"; do
     case "$arg" in
       --entrada=*) entrada="${arg#*=}" ;;
+      --aceitar-deriva=*)
+        [ "$tem_aceitar" = 0 ] || { echo "Erro: --aceitar-deriva foi dado mais de uma vez; junte os itens com vírgula" >&2; return 2; }
+        tem_aceitar=1; aceitar="${arg#*=}" ;;
       *) echo "Erro: argumento desconhecido: $arg" >&2; return 2 ;;
     esac
   done
+  if [ "$tem_aceitar" = 1 ] && [ -z "$aceitar" ]; then
+    echo "Erro: --aceitar-deriva pede os itens (ex.: --aceitar-deriva=woocommerce,megamenu ou --aceitar-deriva=@sem-base)" >&2
+    return 2
+  fi
   if [ -z "$entrada" ]; then
     mkdir -p "$SAIDA_DIR"
     entrada="${SAIDA_DIR}/inventario-prod-$(date -u +%Y%m%d-%H%M%S).json"
@@ -145,7 +203,21 @@ cmd_inventario() {
     echo "Inventário salvo em ${entrada#"${ROOT_DIR}"/}"
     echo
   fi
-  python3 "${ROOT_DIR}/scripts/plugins/inventario.py" --entrada="$entrada"
+  # Aceitar vem ANTES do relatório: depois de aceita, a deriva não aparece mais na mesma chamada.
+  if [ "$tem_aceitar" = 1 ]; then
+    python3 "${ROOT_DIR}/scripts/plugins/deriva.py" aceitar --saidas "$SAIDA_DIR" --entrada "$entrada" --slugs "$aceitar" || return 2
+    echo
+  fi
+  local status=0
+  python3 "${ROOT_DIR}/scripts/plugins/inventario.py" --entrada="$entrada" --saidas="$SAIDA_DIR" || status=$?
+  return "$status"
+}
+
+# Alarme de deriva sem SSH (P0-1): só GET em duas páginas públicas. Serve para as semanas em que a janela da
+# Locaweb está fechada; o veredito vem do inventário.
+cmd_deriva_publica() {
+  [ "$#" -eq 0 ] || { echo "Erro: argumento desconhecido: $1" >&2; return 2; }
+  python3 "${ROOT_DIR}/scripts/plugins/deriva.py" publico --saidas "$SAIDA_DIR" --site "${UONIX_SITE_PUBLICO:-https://uonix.com.br}"
 }
 
 cmd_contratos() {
@@ -199,6 +271,26 @@ sondar_janela() {
   [[ "$saida" == *JANELA-ABERTA* ]]
 }
 
+# A sonda da janela e a leitura do código gerenciado de produção numa conexão só (P0-2): a Locaweb conta
+# conexões, e uma a mais por aplicação não se justifica. Imprime a resposta inteira (JANELA-ABERTA, o
+# manifesto marcado e o total); quem a interpreta é fidelidade.py. Sem a palavra JANELA-ABERTA, a janela
+# está fechada. Só leitura em produção.
+montar_comando_sonda() {
+  : "${LOCAWEB_DOCUMENT_ROOT:?Defina LOCAWEB_DOCUMENT_ROOT}"
+  printf '%s\n' "echo JANELA-ABERTA; $(comando_manifesto)"
+}
+
+sondar_janela_e_ler_codigo() {
+  # shellcheck source=scripts/lib/ssh-transport.sh
+  source "${ROOT_DIR}/scripts/lib/ssh-transport.sh"
+  local saida status=0 remoto
+  remoto="$(montar_comando_sonda)" || return 1
+  saida="$(com_vigia "${UONIX_PLUGINS_LIMITE_SONDA:-30}" uonix_transport_ssh_once prod "$remoto")" || status=$?
+  uonix_transport_close_master prod
+  printf '%s\n' "$saida"
+  return "$status"
+}
+
 cmd_aplicar_producao() {
   local lock="" confirmacao="" max_horas="${UONIX_PLUGINS_LOCK_MAX_HORAS:-72}"
   for arg in "$@"; do
@@ -226,9 +318,18 @@ cmd_aplicar_producao() {
 
   carregar_env
   : "${LOCAWEB_ACCOUNT_ROOT:?Defina LOCAWEB_ACCOUNT_ROOT}" "${LOCAWEB_DOCUMENT_ROOT:?}" "${LOCAWEB_PHP_BIN:?}" "${LOCAWEB_WP_BIN:?}"
-  echo "== sonda da janela SSH"
-  sondar_janela || { echo "Erro: produção não respondeu em ${UONIX_PLUGINS_LIMITE_SONDA:-30}s (janela SSH fechada?). Nada foi alterado." >&2; return 30; }
+  echo "== sonda da janela SSH e leitura do código gerenciado de produção"
+  local resposta
+  resposta="$(sondar_janela_e_ler_codigo)" || true
+  [[ "$resposta" == *JANELA-ABERTA* ]] \
+    || { echo "Erro: produção não respondeu em ${UONIX_PLUGINS_LIMITE_SONDA:-30}s (janela SSH fechada?). Nada foi alterado." >&2; return 30; }
   echo "   janela aberta"
+  # P0-2: o código gerenciado de produção tem de ser o que o ensaio exercitou. Vem antes do backup do banco:
+  # recusar aqui não custa nada, e o motivo diz se falta deploy ou se produção mudou depois do ensaio.
+  local codigo
+  codigo="$(python3 "${ROOT_DIR}/scripts/plugins/fidelidade.py" conferir --lock "$lock" --resposta-bruta <<<"$resposta" 2>&1)" \
+    || { echo "Erro: ${codigo}. Nada foi alterado." >&2; return 30; }
+  echo "   ${codigo}"
 
   local stamp bk
   stamp="plugins-$(date -u +%Y%m%d-%H%M%S)"
@@ -425,6 +526,7 @@ main() {
   [ "$#" -gt 0 ] && shift
   case "$comando" in
     inventario) cmd_inventario "$@" ;;
+    deriva-publica) cmd_deriva_publica "$@" ;;
     relatorio) cmd_relatorio "$@" ;;
     contratos) cmd_contratos "$@" ;;
     ensaiar) cmd_ensaiar "$@" ;;

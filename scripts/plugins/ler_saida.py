@@ -10,6 +10,12 @@ ausente, JSON inválido, lista de plugins vazia) grava a saída bruta em
 <destino>.bruto.txt para diagnóstico e sai com 1. Nunca produz um inventário
 vazio com sucesso.
 
+O manifesto do código gerenciado (@@MANIFESTO, mais o total @@MANIFESTO_TOTAL impresso depois da
+última linha) e o ambiente (@@AMBIENTE, um JSON com php, wp_cli e db) são opcionais (P0-2) e ficam
+em "producao". Manifesto ilegível vira "producao": {"erro": ...}; ambiente ilegível vira
+"erro_ambiente" ao lado do manifesto. Nenhum dos dois derruba o inventário, que continua valendo
+para o resto da esteira.
+
 Uso: ler_saida.py DESTINO.json < saida-bruta
 """
 from __future__ import annotations
@@ -18,6 +24,9 @@ import json
 import pathlib
 import re
 import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from fidelidade import FidelidadeInvalida, ler_ambiente, ler_manifesto  # noqa: E402
 
 
 class SaidaInvalida(ValueError):
@@ -48,7 +57,40 @@ def separar(texto: str) -> dict:
     nucleo = _nucleo(partes)
     if nucleo:
         dados["nucleo"] = [nucleo]
+    producao = _producao(partes)
+    if producao is not None:
+        dados["producao"] = producao
     return dados
+
+
+def _producao(partes: dict[str, list[str]]) -> dict | None:
+    """Manifesto do código gerenciado e ambiente (PHP, WP-CLI, banco) de produção (P0-2), ou None se a
+    leitura não os pediu (formato anterior). Falha aqui NUNCA derruba o inventário. O que decide é o
+    manifesto: parcial ele não é guardado (o total que o servidor imprime depois da última linha precisa
+    bater com as linhas lidas, senão uma conexão cortada viraria "só estes arquivos existem") e vira
+    {"erro": motivo}. O ambiente é só aviso: se não puder ser lido, o manifesto vale mesmo assim e o motivo
+    fica em "erro_ambiente" (um `wp eval` desligado em produção não pode apagar a comparação do código)."""
+    if "AMBIENTE" not in partes and "MANIFESTO" not in partes:
+        return None
+    if "MANIFESTO" not in partes:
+        return {"erro": "a leitura trouxe o ambiente mas não o manifesto do código gerenciado"}
+    try:
+        total = "\n".join(partes.get("MANIFESTO_TOTAL", [])).strip()
+        if not total.isdigit():
+            raise FidelidadeInvalida("o servidor não informou o total de arquivos do manifesto (conexão cortada?)")
+        linhas = [l for l in partes["MANIFESTO"] if l.strip()]
+        if len(linhas) != int(total):
+            raise FidelidadeInvalida(f"manifesto incompleto: {len(linhas)} linhas lidas de {total}")
+        producao: dict = {"manifesto": ler_manifesto("\n".join(linhas))}
+    except FidelidadeInvalida as erro:
+        return {"erro": str(erro)}
+    try:
+        if "AMBIENTE" not in partes:
+            raise FidelidadeInvalida("a leitura não trouxe o ambiente")
+        producao["ambiente"] = ler_ambiente("\n".join(partes["AMBIENTE"]).strip())
+    except FidelidadeInvalida as erro:
+        producao["erro_ambiente"] = str(erro)
+    return producao
 
 
 def _nucleo(partes: dict[str, list[str]]) -> dict | None:

@@ -10,9 +10,10 @@ O preparo de uma sessão de navegador exclusiva e a habilitação limitada por c
 
 | # | Comando | O que faz | Muda algo? |
 |---|---|---|---|
-| 1 | `atualizar.sh inventario` | Lê produção e lista o que tem atualização, por camada. | Não |
+| 1 | `atualizar.sh inventario` | Lê produção, lista o que tem atualização, por camada, e acusa **deriva** de versão. | Não (só com `--aceitar-deriva`, que grava na pasta de saídas local) |
 | 2 | `atualizar.sh ensaiar` | Clona produção para o local, atualiza lá, confere o site e grava um **lock** se ficar verde. | Só o local |
 | 3 | `atualizar.sh aplicar-producao --lock=… --confirmacao=…` | Aplica em produção as versões exatas do lock. | **Produção** |
+| — | `atualizar.sh deriva-publica` | Alarme de deriva **sem SSH**, por duas páginas públicas. Não é prova. | Não |
 | — | `atualizar.sh estado-producao` | Mostra manutenção, job vivo e fim do log. Use depois de qualquer queda. | Não |
 
 O ciclo, na prática:
@@ -83,6 +84,8 @@ O núcleo (`wordpress`, item único da camada `nucleo`) passa pela mesma esteira
 
 Por isso, desde 2026-10-05, a atualização automática está **desligada** em todos os plugins e temas de produção. O `inventario` reprova (bandeira) se alguma voltar a ser ligada.
 
+Desligar o interruptor **não bastou**: em 2026-12-10 o WooCommerce de produção foi de 11.3.1 para 11.3.2 sozinho, por uma atualização automática do próprio WordPress (o log do `fluent-smtp` registra o e-mail "Alguns plugins foram atualizados automaticamente"), com `auto_update=off` em todos os itens e sem ensaio. A causa não foi provada; a hipótese é que a resposta da API do wordpress.org marca a versão como atualização forçada, e isso não passa pelo interruptor do painel. Por isso o `inventario` não confia no interruptor e também compara cada versão com o que a última aplicação deixou em produção: [deriva de versão](#deriva-de-versão).
+
 ## Inventário de produção (só leitura)
 
 Requer a janela SSH da Locaweb aberta. Rode do checkout principal, que tem o `.env`:
@@ -96,10 +99,27 @@ O comando faz uma única conexão SSH, cortada em 150 s (`UONIX_PLUGINS_LIMITE_S
 | Saída | Significado |
 |---|---|
 | `0` | Nenhuma bandeira. |
-| `10` | Há bandeira: versão major na camada crítica, plugin ou tema sem classificação, atualização automática ligada, ou versão nova indisponível por exigir PHP ou WordPress acima do site. |
+| `10` | Há bandeira: versão major na camada crítica, plugin ou tema sem classificação, atualização automática ligada, versão nova indisponível por exigir PHP ou WordPress acima do site, ou [deriva de versão](#deriva-de-versão). |
 | `1`/`2` | A leitura falhou. Quando a saída de produção vem incompleta, ela fica guardada em `tmp/plugins/*.bruto.txt`. |
 
 Para reclassificar um JSON já salvo, sem conectar: `atualizar.sh inventario --entrada=tmp/plugins/<arquivo>.json`.
+
+A mesma conexão lê, além das versões, o **ambiente** de produção (PHP, WP-CLI e MariaDB, por `wp eval`) e o **manifesto** do código gerenciado (`sha256` de cada arquivo de `themes/kadence-child` e `mu-plugins`). O `ler_saida.py` os separa pelos marcadores `@@AMBIENTE`, `@@MANIFESTO` e `@@MANIFESTO_TOTAL`, e o inventário vai para o ensaio com eles em `producao`. O total é impresso **depois** da última linha: se a conexão cortar no meio, o total não chega ou não bate, e o manifesto é descartado sem derrubar o inventário (vira `producao.erro`). Nada é gravado em produção.
+
+### Deriva de versão
+
+A **linha de base** é o que a esteira sabe que está em produção, item a item: o que a última aplicação deixou (as linhas `@@VERSAO` do bloco final do `aplicar-plugins-<carimbo>.log`, que só valem se o log tem `@@STATUS=`, sem slug repetido e sem versão `?`) e o que foi aceito depois (`deriva-aceita.json`, na pasta de saídas). Vale o mais recente, item a item. O `inventario` acusa **deriva** quando a versão instalada é outra:
+
+```text
+- deriva: plugin woocommerce esperado 11.3.1, atual 11.3.2 (aplicação plugins-20261126-011733)
+  Se é o estado que você quer em produção: atualizar.sh inventario --aceitar-deriva=woocommerce
+```
+
+A deriva é bandeira (saída `10`). Fora dela: o código próprio (camada `propria`, o tema filho, que muda de versão a cada deploy), `must-use` e `drop-in`, e o item sem leitura de versão. **Item que a esteira nunca aplicou não tem linha de base** e não pode derivar; o relatório o lista, e `--aceitar-deriva=@sem-base` adota a versão de hoje como base de todos de uma vez (nunca mexe em item que já tem base). Silêncio não é verde: sem nenhuma aplicação nem aceite lido, ou com base mas sem nenhum item comparável (versão ilegível, inventário de outro lugar), o relatório traz um `AVISO` dizendo que nada foi comparado, para que "nenhuma deriva" não seja lida como saúde. Um inventário que não tem o formato esperado sai `2` com mensagem, nunca com traceback.
+
+`--aceitar-deriva=a,b` move a linha de base de cada item para a versão que produção tem **agora**. Aceitar vem antes do relatório: na mesma chamada a deriva já não aparece. É tudo ou nada: um item que não existe no inventário, que é código próprio ou com versão ilegível recusa a chamada inteira (saída `2`) sem gravar nada. Use só depois de conferir que esse é o estado que você quer em produção: aceitar uma subida que ninguém ensaiou é decisão sua, e fica registrada com data e a versão de antes.
+
+Sem a janela SSH: `atualizar.sh deriva-publica` faz dois GET anônimos (`/` e `/cotacao/`) e compara o que o site mostra com a linha de base: o `?ver=` dos ativos de `woocommerce`, `megamenu`, `kadence-blocks`, `fluentform`, `woocommerce-products-filter` e do tema `kadence`, e o `<meta generator>` do WordPress e do Site Kit. Saída `0` sem alarme, `10` com alarme, `2` se uma página não pôde ser lida (não há leitura parcial) **ou se nenhum item pôde ser comparado**: o site não mostrou nenhuma versão reconhecível, ou nenhum dos itens que ele mostra tem linha de base. Silêncio não é verde, e o relatório diz qual dos dois casos foi. A busca só segue redirecionamento para `http` e `https`, e o leitor é linear no tamanho da página (a página é dado não confiável). **É alarme, não prova**: cobre 8 dos itens, uma página em cache pode mostrar a versão anterior, e quem confirma é o inventário. Ficam de fora, de propósito, o `woocommerce-products-slider` (o `?ver=` dele é a versão do WordPress) e o `woo-rfq-for-woocommerce` (o mu-plugin 32 troca o `?ver=` por um carimbo); o `Stable tag` do `readme.txt` também não prova versão. Item novo só entra na lista (`versao_publica.py`) depois de medido contra o WP-CLI de produção.
 
 ## Ensaio local — muta só o ambiente local
 
@@ -132,6 +152,16 @@ O comando faz, nesta ordem:
    - contratos estáticos do que mudou, smoke e jornada vital depois de cada etapa concluída; falha vital, dependência ausente, prova incompleta ou limpeza incompleta bloqueiam o lock.
 7. **Lock** (`lock.json`), gravado **só quando tudo fica verde**, com as versões que a entrega 3 vai aplicar em produção.
 
+**WP-CLI fixo.** O ensaio roda o WP-CLI de uma release fixada no código (`WPCLI_VERSAO`, `WPCLI_SHA512` e `WPCLI_URL`, em `ensaio.py`). O phar existente é conferido pelo sha512; se não bater, é baixado para um arquivo novo, conferido de novo e só então substitui o antigo (se o baixado não bater, é apagado e o ensaio sai `30`). A versão vai para o lock (`wpcli_local`). Antes, o ensaio baixava o "último" phar e conferia o hash contra um `.sha512` publicado no mesmo lugar, que acompanha qualquer troca; assim o WP-CLI foi de 2.12.0 para 3.0.1 sem aviso e sem que o ensaio dissesse. **Para trocar a versão:** altere as três constantes (`WPCLI_VERSAO`, `WPCLI_SHA512` e, se o padrão da URL mudar, `WPCLI_URL`) e obtenha o sha512 de uma fonte independente do arquivo baixado: o `.sha512` que a release publica, ou o `sha512sum` de um phar que você baixou e conferiu por outro caminho. O teste (`test-plugins-ensaio.py`) cobre o fluxo, e o ensaio seguinte mostra `WP-CLI: <versão>` no relatório.
+
+**Fidelidade com produção** (`fidelidade.py`). O ensaio só vale para o que produção de fato roda. Em 2026-11-25 o WooCommerce 11.3.1 passou na jornada porque o mu-plugin 34 do master estava no ensaio e ainda não estava em produção; quem percebeu fui eu, lendo o log. Agora o ensaio mede o manifesto do código gerenciado **servido pelo contêiner** (o que o `compose.yml` monta em `/var/www/html/wp-content`, e não o repositório) logo depois do alinhamento e de novo no fim; se mudou no meio, sai `20`. O escopo é o mesmo do deploy (`prepare-deploy-bundle.sh`): o tema `kadence-child`, `mu-plugins/uonix-core.php` e `mu-plugins/uonix-*/`, sem `uonix-local`, `.DS_Store` nem `._*`. O resultado entra no lock (campo `fidelidade`, selado pelo sha256) e no relatório do ensaio:
+
+- `código gerenciado igual ao de produção`: tudo certo;
+- `DIVERGE`: o ensaio exercitou código diferente do de produção, com os nomes dos arquivos (falta em produção, conteúdo diferente, só existe em produção) e o aviso para publicar o master por deploy. **Não reprova o ensaio**: o deploy pendente pode sair antes da aplicação;
+- `NÃO CONFERIDA`: a leitura não trouxe o manifesto (inventário anterior ao P0-2, ou cortado).
+
+O **ambiente** (PHP, WP-CLI e MariaDB, comparados só pela série `x.y`) é só aviso: ambiente que não pôde ser lido, de um lado ou do outro, não apaga a comparação do código.
+
 Tudo fica em `tmp/plugins/ensaio-<data>/`: inventário, plano, backup, smokes, relatório e lock. A jornada acrescenta `jornada-antes.json`, `jornada-etapa-N.json` e subpastas homônimas com `relatorio.json` e `cotacao.png`; falhas também geram `jornada-falha.json`. Só os dados sintéticos exclusivos do teste são removidos; não se limpa o banco ou a caixa Mailpit globalmente.
 
 | Saída | Significado |
@@ -158,7 +188,7 @@ A lista sai de `ensaio.py`, na função `smoke()`:
 
 Cada marcador foi **medido desligando o plugin** no local, e o check precisa ficar vermelho nesse caso. Exemplo: o texto `mega-menu-item` sozinho não serve, porque o nosso CSS inline o repete. Sem o Max Mega Menu, sobravam 71 ocorrências. Ao mudar um marcador, repita a medição.
 
-O WP-CLI do ensaio roda dentro do container do site, no mesmo PHP que serve as páginas, a partir de um `wp-cli.phar` conferido pelo sha512 publicado.
+O WP-CLI do ensaio roda dentro do container do site, no mesmo PHP que serve as páginas, a partir do `wp-cli.phar` da release fixada no código (`WPCLI_VERSAO`), conferido pelo sha512 que também está no código.
 
 ## Aplicação em produção
 
@@ -177,9 +207,15 @@ bash scripts/plugins/atualizar.sh aplicar-producao --lock=tmp/plugins/ensaio-<da
 O comando faz, nesta ordem:
 
 1. **Validação do lock** (`lock.py`). O lock é recusado se o sha256 não conferir, se o resultado não for verde, se tiver mais de 72 h (`UONIX_PLUGINS_LOCK_MAX_HORAS`), se tiver algum item cujo código não carrega no local ou se tiver um slug inválido. Plugin e tema são aceitos (campo `tipo` do item); qualquer outro tipo é recusado. Plugin e tema são aceitos (`tipo` do item); outro tipo é recusado.
-2. **Sonda da janela SSH**, com corte em 30 s. Janela fechada pendura em silêncio; aqui ela falha rápido.
-3. **Backup do banco** de produção (`backup-remote-database.sh`), sob cão de guarda.
-4. **Job remoto** (`remoto-aplicar.sh`). Ele é enviado ao servidor e roda **desacoplado da conexão** (`nohup`, com log e status em `_uonix-deploy-backups/plugins-<data>/`):
+2. **Sonda da janela SSH**, com corte em 30 s. Janela fechada pendura em silêncio; aqui ela falha rápido. A mesma conexão lê o manifesto do código gerenciado de produção (só leitura).
+3. **Conferência da fidelidade** (`fidelidade.py conferir`), **antes do backup**: recusar aqui não custa nada. O manifesto lido agora tem de ser o que o ensaio exercitou. Divergência sai `30`, com `Nada foi alterado.` e o motivo:
+   - `o ensaio exercitou código gerenciado que produção ainda não tem (…)`: falta o deploy; publique o master e rode de novo (o lock segue válido até vencer);
+   - `o código gerenciado de produção mudou desde o ensaio`: produção mudou depois do ensaio; refaça o ensaio;
+   - `não consegui ler o manifesto`: a conexão cortou o manifesto; não é janela fechada.
+
+   Se o ensaio tinha achado divergência e o deploy saiu depois, a conferência passa e diz `o deploy que faltava no dia do ensaio já foi feito`. Lock anterior ao P0-2 (sem o campo) segue com `AVISO`.
+4. **Backup do banco** de produção (`backup-remote-database.sh`), sob cão de guarda.
+5. **Job remoto** (`remoto-aplicar.sh`). Ele é enviado ao servidor e roda **desacoplado da conexão** (`nohup`, com log e status em `_uonix-deploy-backups/plugins-<data>/`):
    - **preflight:** produção precisa estar nas versões "de" do lock; se divergir, sai 30 sem alterar nada;
    - backup das pastas dos plugins e dos temas (`plugin-<slug>.tar.gz` e `tema-<slug>.tar.gz`); o `tar` que sai com 1 (arquivo mudou durante a leitura, comum com o site vivo) é repetido até 3 vezes, 5 s entre elas (`TAR_TENTATIVAS`, `TAR_ESPERA`), e um erro de verdade (2 ou mais) aborta na hora; o arquivo gerado precisa ser legível (`tar -tzf`);
    - modo de manutenção e atualização em **etapas**: os plugins fora da camada crítica formam um lote, e cada crítico é uma etapa sozinho; a versão instalada é conferida, e o `wp wc update` também;
@@ -192,9 +228,9 @@ O comando faz, nesta ordem:
    Os plugins de etapas anteriores que passaram no smoke ficam aplicados.
 
    **A restauração devolve as pastas, não o banco.** Migrações de banco (`wp wc update`, upgrades de plugin) não são desfeitas. Se for preciso voltar o banco, o dump está em `_uonix-deploy-backups/plugins-<data>/db-prod-<data>.sql.gz`. Restaurar esse dump desfaz também o que foi gravado depois dele, como solicitações de orçamento, e por isso é uma decisão manual.
-5. **Smoke de produção** do Mac (`smoke_producao.py`), só leitura, com os mesmos marcadores do ensaio e as páginas extras do ensaio (produto, post, serviço).
-6. **Registro** em `aplicacao-<backup>.json`, ao lado do lock, com o log do job em `aplicar-<backup>.log`.
-7. **Relatório por e-mail** (`relatorio_email.py`), veja abaixo. Ele roda em toda saída que chegou ao job (0, 20, 30 do preflight, 40 e 50) e **nunca muda a saída**: se o envio falhar, só aparece um aviso com o comando para reenviar.
+6. **Smoke de produção** do Mac (`smoke_producao.py`), só leitura, com os mesmos marcadores do ensaio e as páginas extras do ensaio (produto, post, serviço).
+7. **Registro** em `aplicacao-<backup>.json`, ao lado do lock, com o log do job em `aplicar-<backup>.log`.
+8. **Relatório por e-mail** (`relatorio_email.py`), veja abaixo. Ele roda em toda saída que chegou ao job (0, 20, 30 do preflight, 40 e 50) e **nunca muda a saída**: se o envio falhar, só aparece um aviso com o comando para reenviar.
 
 Aplicar o mesmo lock duas vezes é seguro: na segunda vez, produção já está nas versões "para", o preflight detecta drift e nada muda.
 
@@ -202,7 +238,7 @@ Aplicar o mesmo lock duas vezes é seguro: na segunda vez, produção já está 
 |---|---|
 | `0` | Aplicado, com o smoke do job e o smoke de produção do Mac verdes. |
 | `20` | Parou numa etapa, restaurou, e o site ficou **verde** de novo, nos dois smokes. |
-| `30` | Recusado sem alterar nada: lock, confirmação, janela, backup, drift ou site já falhando antes. |
+| `30` | Recusado sem alterar nada: lock, confirmação, janela, código gerenciado de produção diferente do ensaio, backup, drift ou site já falhando antes. |
 | `40` | O job não terminou normalmente: a conexão caiu ou ele foi interrompido por sinal. **Não reexecute:** rode `estado-producao`. |
 | `50` | **Intervenção necessária:** uma restauração falhou, o site seguiu vermelho depois de restaurar tudo, ou o smoke do Mac ficou vermelho depois de o job dizer que estava verde. Os caminhos do backup são impressos. |
 
