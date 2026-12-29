@@ -59,12 +59,22 @@ _LOG = re.compile(r"^aplicar-plugins-([0-9]{8}-[0-9]{6})\.log\Z")
 # Igual ao `_STATUS_FINAL` do relatorio_email (a mesma marca do job): `[0-9]`, e o `$` com `re.M` é o fim da linha.
 _STATUS = re.compile(r"^@@STATUS=[0-9]+$", re.M)
 _FORMATO_HORA = "%Y-%m-%dT%H:%M:%SZ"
+# O `strptime` com `%Y` aceita o ano em dígitos de outra escrita (medido em 3.9.20 e 3.14.5: '٢٠٢٦-12-15T10:00:00Z' vira 2026-12-15 10:00),
+# e o aceite entraria na base com uma data que ninguém escreveu. O que o `aceitar` grava é ASCII; qualquer outra coisa não é data do aceite.
+_ACEITO_EM = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 # (chave no inventário, tipo no lock)
 TIPOS = (("plugins", "plugin"), ("temas", "tema"), ("nucleo", "nucleo"))
 
 
 class DerivaInvalida(Exception):
     pass
+
+
+def _hora_do_aceite(texto) -> dt.datetime:
+    """A hora de um aceite (UTC, sem fuso). ValueError se não for texto no formato que o `aceitar` grava, em dígitos ASCII."""
+    if not isinstance(texto, str) or not _ACEITO_EM.fullmatch(texto):
+        raise ValueError("data do aceite fora do formato")
+    return dt.datetime.strptime(texto, _FORMATO_HORA)
 
 
 def _ler_regular(arq: pathlib.Path, limite: int) -> tuple[bytes, str]:
@@ -122,7 +132,7 @@ def _ler_aceites(saidas: pathlib.Path, avisos: list[str], agora: dt.datetime, li
                 raise ValueError("entrada inválida")
             if not isinstance(entrada.get("versao"), str) or not VERSAO.match(entrada["versao"]):
                 raise ValueError("versão inválida")
-            quando = dt.datetime.strptime(entrada["aceito_em"], _FORMATO_HORA)
+            quando = _hora_do_aceite(entrada["aceito_em"])
         except (ValueError, KeyError, TypeError):
             avisos.append(f"{ACEITES}: a entrada de {slug!r} é inválida e foi ignorada")
             continue
@@ -224,7 +234,7 @@ def carregar_base(saidas: pathlib.Path, limite_log: int = LIMITE_LOG, agora: dt.
                           f"{', '.join(descartados[:5])}")
     aceites = _ler_aceites(saidas, avisos, agora, limite_log)
     for slug, entrada in aceites.items():
-        quando = dt.datetime.strptime(entrada["aceito_em"], _FORMATO_HORA)
+        quando = _hora_do_aceite(entrada["aceito_em"])
         eventos.append((quando, 1, slug, entrada["versao"], f"aceite de {entrada['aceito_em'][:10]}"))
     itens: dict[str, dict] = {}
     for quando, _, slug, versao, origem in sorted(eventos, key=lambda e: (e[0], e[1])):
@@ -353,7 +363,9 @@ def _aceitar_sob_trava(saidas: pathlib.Path, politica: dict, atuais: dict[str, t
                        adotar_sem_base: bool, agora: dt.datetime) -> list[str]:
     base = carregar_base(saidas, agora=agora)
     # Os avisos da leitura dos aceites já estão em base["avisos"]: a base lê o mesmo arquivo, com o mesmo `agora`, sob esta trava.
-    gravados = _ler_aceites(saidas, [], agora)
+    # Esta segunda leitura guarda os seus, para saber quais deles são do arquivo de aceites (o texto é o mesmo nas duas leituras).
+    avisos_do_arquivo: list[str] = []
+    gravados = _ler_aceites(saidas, avisos_do_arquivo, agora)
     mensagens: list[str] = []
     mudou = False
     pulados: list[str] = []
@@ -389,8 +401,10 @@ def _aceitar_sob_trava(saidas: pathlib.Path, politica: dict, atuais: dict[str, t
             mensagens.append(f"{slug} ({tipo}): esperado {esperado['versao']} → aceito {versao}")
     if mudou:
         _gravar_aceites(saidas, gravados)
-        # O arquivo que não se leu é substituído por este: sem o aviso, o que ele tinha sumiria sem ninguém saber.
-        mensagens.extend(f"AVISO: {a}" for a in base["avisos"])
+        # O arquivo é regravado só com as entradas válidas: o que a leitura ignorou (um aceite com data no futuro, uma entrada inválida, o
+        # arquivo inteiro que não se leu) SAI do arquivo agora. O aviso da leitura diz "ignorado", e o que o operador precisa saber aqui é que
+        # deixou de existir: sem isso, o que ele tinha sumiria sem ninguém saber.
+        mensagens.extend(f"AVISO: {a}{' — removido do arquivo ao regravá-lo' if a in avisos_do_arquivo else ''}" for a in base["avisos"])
     return mensagens
 
 

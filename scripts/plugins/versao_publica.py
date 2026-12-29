@@ -39,6 +39,7 @@ SITE_PADRAO = "https://uonix.com.br"
 # produtos, que a home não carrega).
 PAGINAS = ("/", "/cotacao/")
 LIMITE_BYTES = 3_000_000
+PRAZO_MAXIMO = 3600
 
 # `[0-9]` e `\Z`: `\d` casa dígito de qualquer escrita em Unicode (٣.١٠.١١) e `$` casa antes de um `\n` no fim. O texto do site é
 # dado não confiável, e a versão que o WP-CLI imprime é ASCII.
@@ -196,6 +197,12 @@ def buscar(base: str = SITE_PADRAO, caminhos: tuple[str, ...] = PAGINAS, timeout
     # `\Z` e não `$`: o `$` aceitaria um `\n` no fim do endereço, que o http.client recusa já com a conexão aberta.
     if not re.match(r"^https?://[^/\s]+/?\Z", base or "", re.I):
         raise LeituraPublicaFalhou(f"endereço inválido (só http e https, sem caminho): {sanear_endereco(base)}")
+    # O prazo é um número finito e maior que zero. `inf`, `1e999` e `1e308` passam pelo `float()` e estouram no socket com OverflowError
+    # (não é OSError nem ValueError: traceback e saída 1); `nan` e `-1` chegam ao socket e voltam com a mensagem do urllib; `0` vira
+    # "Operation now in progress" (socket não bloqueante). Aqui a recusa é uma só, antes de abrir qualquer conexão. O teto é o de
+    # uma hora: o prazo é por operação de socket, e passar disso não é um prazo, é a falta dele.
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= PRAZO_MAXIMO:
+        raise LeituraPublicaFalhou(f"prazo (timeout) inválido: {sanear_endereco(timeout, 40)}; use um número de segundos maior que 0 e até {PRAZO_MAXIMO}")
     paginas = []
     for caminho in caminhos:
         url = base.rstrip("/") + caminho
@@ -217,5 +224,9 @@ def buscar(base: str = SITE_PADRAO, caminhos: tuple[str, ...] = PAGINAS, timeout
             raise LeituraPublicaFalhou(f"não consegui ler {url}: {sanear_endereco(erro)}") from erro
         if len(corpo) > limite:
             raise LeituraPublicaFalhou(f"{url} passa do limite de {limite} bytes")
+        if not corpo.strip():
+            # Um 200 sem corpo (ou um 204) não é página: a comparação a leria como "esta página não mostra nenhum item", e o que só ela mostra
+            # (o filtro de produtos está em `/cotacao/`) sairia da vigília sem aviso, com a saída 0. Silêncio não é verde.
+            raise LeituraPublicaFalhou(f"{url} veio vazia (HTTP 200 ou 204 sem corpo): a página não foi lida e a comparação não pode seguir sem ela")
         paginas.append(corpo.decode("utf-8", errors="replace"))
     return paginas

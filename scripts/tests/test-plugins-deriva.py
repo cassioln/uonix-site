@@ -18,6 +18,7 @@ import http.server
 import json
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import sys
@@ -1284,6 +1285,53 @@ with tempfile.TemporaryDirectory() as tmp:
     checar(dados_e == b"" and motivo_e == "acima do limite de 1048576 bytes", f"o arquivo esparso de 64 MB é recusado pelo limite de 1 MB: {len(dados_e)} {motivo_e!r}")
     checar(pico < 8 * 1024 * 1024, f"a leitura do arquivo de 64 MB parou perto do limite de 1 MB, sem carregá-lo inteiro: pico de memória {pico / 1024 / 1024:.1f} MB")
 
+# --- L10: `deriva.py publico --timeout`: o prazo tem de ser um número finito e maior que zero. `inf`, `1e999` e `1e308` passavam pelo `float()` e
+#     estouravam no socket com OverflowError (medido em 3.14.5: "timestamp out of range for platform time_t"; em 3.9.20: "timestamp too large to
+#     convert to C _PyTime_t"), que não é OSError nem ValueError: traceback e saída 1, fora do contrato 0/10/2. `nan` e `-1` já saíam 2 por acaso,
+#     com a mensagem do urllib; `0` virava "Operation now in progress" (o socket não bloqueante). Os valores vêm da linha de comando, e a recusa
+#     é a mesma para todos, antes de abrir qualquer conexão (o servidor de teste prova que ninguém foi chamado). ---
+with Servidor(PAGINAS_OK) as srv_t, tempfile.TemporaryDirectory() as tmp_t:
+    for valor in ("inf", "-inf", "1e999", "1e308", "nan", "-1", "0", "0.0", "-0.0", "abc", ""):
+        r = subprocess.run([sys.executable, "-I", str(RAIZ / "scripts/plugins/deriva.py"), "publico", "--saidas", tmp_t, "--site", srv_t.url, "--timeout", valor],
+                           capture_output=True, text=True, timeout=60)
+        checar(r.returncode == 2 and "Traceback" not in r.stderr and "timeout" in (r.stdout + r.stderr).lower(),
+               f"--timeout {valor!r} deveria sair 2 dizendo que o prazo é inválido, sem traceback (saiu {r.returncode}): {(r.stdout + r.stderr)[-200:]!r}")
+    checar(srv_t.recebidos == [], f"o prazo inválido é recusado ANTES de qualquer conexão: {srv_t.recebidos}")
+    # controle positivo: um prazo comum e a fronteira de baixo (1e-3) seguem funcionando, e a leitura acontece
+    for valor in ("30", "2.5", "0.001"):
+        r = subprocess.run([sys.executable, "-I", str(RAIZ / "scripts/plugins/deriva.py"), "publico", "--saidas", tmp_t, "--site", srv_t.url, "--timeout", valor],
+                           capture_output=True, text=True, timeout=60)
+        checar("Traceback" not in r.stderr and r.returncode in (0, 2, 10) and "prazo" not in r.stdout.lower(),
+               f"controle: --timeout {valor} é um prazo válido e não pode ser recusado como inválido (saiu {r.returncode}): {(r.stdout + r.stderr)[-200:]!r}")
+# `buscar` chamada direto (outro código pode chamá-la sem passar pelo argparse): o mesmo prazo é recusado ali com LeituraPublicaFalhou, e nunca OverflowError
+for valor in (float("inf"), float("-inf"), float("nan"), 1e999, 1e308, 0.0, -1.0):
+    try:
+        versao_publica.buscar("http://127.0.0.1:1", caminhos=("/",), timeout=valor)
+        falhas.append(f"buscar(timeout={valor!r}) deveria levantar LeituraPublicaFalhou")
+    except versao_publica.LeituraPublicaFalhou as erro_:
+        checar("prazo" in str(erro_).lower() or "timeout" in str(erro_).lower(), f"a recusa do prazo {valor!r} diz o que está errado: {erro_}")
+    except Exception as erro_:  # noqa: BLE001
+        falhas.append(f"buscar(timeout={valor!r}) deveria levantar LeituraPublicaFalhou, e levantou {type(erro_).__name__}: {str(erro_)[:80]}")
+
+# --- L11: uma página de 0 bytes (200 sem corpo, ou 204) não é página: some da comparação sem aviso, e o item que só aquela página mostra
+#     (o filtro de produtos está em `/cotacao/`) deixa de ser vigiado enquanto a saída continua 0 ("7 de 7 conferem"). Silêncio não é verde. ---
+for rotulo, rota in (("200 sem corpo", (200, b"", {})), ("204", (204, b"", {}))):
+    with Servidor({**PAGINAS_OK, "/cotacao/": rota}) as srv_v:
+        try:
+            lidas = versao_publica.buscar(srv_v.url)
+            falhas.append(f"página vazia ({rotulo}) deveria levantar LeituraPublicaFalhou, e leu {[len(x) for x in lidas]} bytes")
+        except versao_publica.LeituraPublicaFalhou as erro_:
+            checar("cotacao" in str(erro_) and "vazi" in str(erro_).lower(), f"a recusa da página vazia ({rotulo}) nomeia a página e diz que veio vazia: {erro_}")
+        except Exception as erro_:  # noqa: BLE001
+            falhas.append(f"página vazia ({rotulo}): deveria levantar LeituraPublicaFalhou, e levantou {type(erro_).__name__}: {str(erro_)[:80]}")
+        with tempfile.TemporaryDirectory() as tmp_v:
+            r = subprocess.run([sys.executable, "-I", str(RAIZ / "scripts/plugins/deriva.py"), "publico", "--saidas", tmp_v, "--site", srv_v.url, "--timeout", "3"],
+                               capture_output=True, text=True, timeout=60)
+            checar(r.returncode == 2 and "Traceback" not in r.stderr and "vazi" in r.stdout.lower(),
+                   f"CLI com a página vazia ({rotulo}) deveria sair 2 dizendo que veio vazia (saiu {r.returncode}): {r.stdout[-200:]!r} {r.stderr[-120:]!r}")
+with Servidor(PAGINAS_OK) as srv_v:
+    checar(versao_publica.buscar(srv_v.url) == [HOME, COTACAO], "controle: as duas páginas com corpo continuam sendo lidas")
+
 # --- L9: pasta de saídas (ou subpasta, onde ficam os logs) que não se lê. A afirmação é "o que é ignorado por ilegibilidade vira aviso, nunca
 #     silêncio": o `glob` engoliu o erro de permissão nas quatro versões medidas, 3.9, 3.11, 3.12 e 3.14 (a base "sem nenhuma aplicação" passava por saúde), e o `exists()` e o
 #     `is_dir()` de um filho da pasta sem travessia levantavam PermissionError no 3.9 a 3.12 (traceback, saída 1, fora do contrato 0/10/2).
@@ -1466,6 +1514,25 @@ with tempfile.TemporaryDirectory() as tmp:
     gravado_f = json.loads((S / ACEITES_NOME).read_text())["aceites"]
     checar(sorted(gravado_f) == ["fluentform", "woocommerce"], f"o aceite do futuro sai do arquivo e o válido fica: {sorted(gravado_f)}")
     checar(any(m.startswith("AVISO") and "megamenu" in m and "futuro" in m for m in msgs_f), f"o aceitar diz que o aceite do futuro foi ignorado: {msgs_f}")
+    # O aceite que a base ignora é APAGADO do arquivo na regravação: o aviso diz "removido", e não só "ignorado" (que sugere que ele ainda está lá).
+    checar(any(m.startswith("AVISO") and "megamenu" in m and "removid" in m for m in msgs_f),
+           f"o aviso do aceitar diz que o aceite do futuro foi REMOVIDO do arquivo, e não só ignorado: {msgs_f}")
+
+# --- S3: `aceito_em` em dígitos de outra escrita. O `strptime` com `%Y` aceita o ano em dígitos árabes (medido em 3.9.20 e 3.14.5:
+#     '٢٠٢٦-12-15T10:00:00Z' vira 2026-12-15 10:00), e o aceite entraria na base com uma data que ninguém escreveu. O formato do arquivo é o
+#     que o `aceitar` grava: ASCII. Qualquer outra coisa é entrada inválida, com aviso. ---
+with tempfile.TemporaryDirectory() as tmp:
+    S = montar_saidas(tmp)
+    for rotulo, quando in (("ano em dígitos árabes", "٢٠٢٦-12-15T10:00:00Z"), ("tudo em dígitos árabes", "٢٠٢٦-١٢-١٥T١٠:٠٠:٠٠Z"),
+                           ("fullwidth", "２０２６-12-15T10:00:00Z")):
+        (S / ACEITES_NOME).write_text(json.dumps({"aceites": {"woocommerce": {"tipo": "plugin", "versao": "11.3.2", "antes": "11.3.1", "aceito_em": quando}}}))
+        b_s3 = deriva.carregar_base(S, agora=dt.datetime(2026, 12, 20, 12, 0, 0))
+        checar(b_s3["itens"]["woocommerce"]["versao"] == "11.3.1" and b_s3["aceites"] == 0 and any("woocommerce" in a and "inválid" in a for a in b_s3["avisos"]),
+               f"aceite com data em {rotulo} não vale, e vira aviso (a base segue com a aplicação): {b_s3['itens']['woocommerce']} {b_s3['avisos']}")
+    (S / ACEITES_NOME).write_text(json.dumps({"aceites": {"woocommerce": {"tipo": "plugin", "versao": "11.3.2", "antes": "11.3.1", "aceito_em": "2026-12-15T10:00:00Z"}}}))
+    b_s3 = deriva.carregar_base(S, agora=dt.datetime(2026, 12, 20, 12, 0, 0))
+    checar(b_s3["itens"]["woocommerce"]["versao"] == "11.3.2" and b_s3["aceites"] == 1 and b_s3["avisos"] == [],
+           f"controle: a mesma data em ASCII vale, sem aviso: {b_s3['itens']['woocommerce']} {b_s3['avisos']}")
 
 # --- S1: o log no formato ANTERIOR ao #430 não tem versão validada pelo job: o que não parece versão não vira linha de base ---
 with tempfile.TemporaryDirectory() as tmp:
@@ -1976,6 +2043,232 @@ with tempfile.TemporaryDirectory() as tmp, Servidor(PAGINAS_OK) as srv:
     checar([(m, c) for m, c, _ in srv.recebidos] == [("GET", "/"), ("GET", "/cotacao/")], f"só dois GET: {srv.recebidos}")
     r = subprocess.run(["bash", ATUALIZAR, "deriva-publica", "--lixo"], capture_output=True, text=True, env=env, timeout=120)
     checar(r.returncode == 2, f"argumento desconhecido deveria sair 2 (rc={r.returncode})")
+
+# --------------------------------------------------------------------------- #
+# 12. Fronteiras e ramos que o campeonato de mutação da 2ª passada achou sem teste (cada caso nomeia o que reprovaria)
+# --------------------------------------------------------------------------- #
+INV_WOO_1131 = {"plugins": [{"name": "woocommerce", "status": "active", "version": "11.3.1", "update": "none", "update_version": "", "auto_update": "off"}]}
+AGORA_M = dt.datetime(2026, 12, 20, 12, 0, 0)
+
+# (a) o prazo de `buscar`: o tipo e as fronteiras (a CLI converte para float, mas `buscar` também é chamada direto). Cada valor diz se a recusa é a do PRAZO
+#     (antes de abrir conexão) ou a de conexão (a porta 1 recusa na hora): True não é um prazo de 1 s, "30" e None não são números, 3600 vale e 3601 não.
+def recusa_do_prazo(valor):
+    try:
+        versao_publica.buscar("http://127.0.0.1:1", caminhos=("/",), timeout=valor)
+    except versao_publica.LeituraPublicaFalhou as erro_:
+        return "prazo" in str(erro_)
+    except Exception as erro_:  # noqa: BLE001
+        return f"escapou {type(erro_).__name__}"
+    return "leu"
+
+
+for valor in (True, False, "30", None, [30], 3600.0001, 3601, 10**12):
+    checar(recusa_do_prazo(valor) is True, f"buscar(timeout={valor!r}) deveria recusar o PRAZO (e não deixar escapar outro erro): {recusa_do_prazo(valor)!r}")
+for valor in (3600, 3600.0, 30.0, 1, 0.001):
+    checar(recusa_do_prazo(valor) is False, f"buscar(timeout={valor!r}) é um prazo válido: a recusa só pode ser a da conexão: {recusa_do_prazo(valor)!r}")
+
+# (b) uma página só de espaços e quebras de linha também é página vazia (não é página lida)
+with Servidor({**PAGINAS_OK, "/cotacao/": (200, b"  \n\t \n", {})}) as srv_b:
+    try:
+        versao_publica.buscar(srv_b.url)
+        falhas.append("página só de espaços deveria levantar LeituraPublicaFalhou")
+    except versao_publica.LeituraPublicaFalhou as erro_:
+        checar("cotacao" in str(erro_) and "vazi" in str(erro_).lower(), f"a recusa da página só de espaços nomeia a página e diz que veio vazia: {erro_}")
+
+# (c) `aceito_em` que não é texto (número, nulo, lista, objeto, booleano): entrada inválida com aviso, nas duas leituras, sem traceback
+for quando in (20261215, None, ["2026-12-15T10:00:00Z"], {"a": 1}, True):
+    with tempfile.TemporaryDirectory() as tmp:
+        S = pathlib.Path(tmp)
+        gravar(S, "a", "20261201-120000", log_novo({"woocommerce": "11.3.1"}))
+        (S / ACEITES_NOME).write_text(json.dumps({"aceites": {"woocommerce": {"tipo": "plugin", "versao": "11.3.2", "antes": "11.3.1", "aceito_em": quando}}}))
+        try:
+            b_c = deriva.carregar_base(S, agora=AGORA_M)
+            checar(b_c["itens"]["woocommerce"]["versao"] == "11.3.1" and b_c["aceites"] == 0 and any("woocommerce" in a and "inválid" in a for a in b_c["avisos"]),
+                   f"aceito_em {quando!r} não vale, e vira aviso (a base segue com a aplicação): {b_c['itens']} {b_c['avisos']}")
+        except Exception as erro_:  # noqa: BLE001
+            falhas.append(f"aceito_em {quando!r} não pode derrubar a leitura: {type(erro_).__name__}: {str(erro_)[:80]}")
+
+# (d) a página cortada com EXATAMENTE `limite` bytes entregues (o servidor prometeu mais): é cortada, e a fronteira do limite não a deixa passar
+corpo_d = b"x" * 100
+with ServidorBruto([http_(corpo_d, content_length=5100)]) as srv_d:
+    try:
+        versao_publica.buscar(srv_d.url, caminhos=("/",), limite=100)
+        falhas.append("página cortada com exatamente `limite` bytes entregues foi lida como completa")
+    except versao_publica.LeituraPublicaFalhou as erro_:
+        checar("cortada" in str(erro_), f"a falha da página cortada no limite diz que chegou cortada: {erro_}")
+with ServidorBruto([http_(corpo_d)]) as srv_d:
+    checar(versao_publica.buscar(srv_d.url, caminhos=("/",), limite=100) == ["x" * 100], "controle: a página inteira, de exatamente `limite` bytes, é lida")
+
+# (e) uma referência numérica gigante DEPOIS de um `ver=` válido: a URL não se lê, então não é sinal (e não vale o valor cru)
+veneno = '<link rel="stylesheet" href="/wp-content/plugins/megamenu/a.css?ver=3.10.11&amp;x=&#' + "9" * 5000 + ';">'
+checar(versao_publica.versoes_publicas([veneno]) == {"versoes": {}, "ambiguos": {}}, f"URL com referência numérica gigante não é sinal: {versao_publica.versoes_publicas([veneno])}")
+checar(versao_publica.versoes_publicas(['<link rel="stylesheet" href="/wp-content/plugins/megamenu/a.css?ver=3.10.11&amp;x=1">'])["versoes"] == {"plugin:megamenu": "3.10.11"},
+       "controle: a mesma URL sem o veneno vale")
+
+# (f) `sanear_endereco`: o limite é inclusivo (160 cabe sem reticências) e as corridas de espaço, tab e quebra viram um espaço só
+checar(versao_publica.sanear_endereco("a" * 160) == "a" * 160 and versao_publica.sanear_endereco("a" * 161) == "a" * 160 + "…",
+       "sanear_endereco: 160 caracteres cabem sem reticências, e 161 são cortados em 160 com elas")
+checar(versao_publica.sanear_endereco("a\n\n \t b") == "a b" and versao_publica.sanear_endereco("  a  ") == "a",
+       f"sanear_endereco: corridas de espaço viram um só e as pontas são aparadas: {versao_publica.sanear_endereco('a' + chr(10) * 2 + ' ' + chr(9) + ' b')!r}")
+
+# (g) a folga do relógio é de 10 minutos INCLUSIVE: exatamente 10 minutos à frente vale (aceite e log), 10 minutos e 1 segundo não
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp)
+    for deslocamento, vale in ((dt.timedelta(minutes=10), True), (dt.timedelta(minutes=10, seconds=1), False)):
+        quando = AGORA_M + deslocamento
+        (S / ACEITES_NOME).write_text(json.dumps({"aceites": {"woocommerce": {"tipo": "plugin", "versao": "11.3.1", "antes": None, "aceito_em": quando.strftime("%Y-%m-%dT%H:%M:%SZ")}}}))
+        av_g: list[str] = []
+        v_g = deriva._ler_aceites(S, av_g, AGORA_M)
+        checar(("woocommerce" in v_g) is vale and (av_g == []) is vale and (vale or any("futuro" in a for a in av_g)),
+               f"aceite {deslocamento} à frente do relógio {'vale' if vale else 'não vale, com aviso de futuro'}: {sorted(v_g)} {av_g}")
+(S_g := pathlib.Path(tempfile.mkdtemp(prefix="deriva-g-")))
+try:
+    for deslocamento, vale in ((dt.timedelta(minutes=10), True), (dt.timedelta(minutes=10, seconds=1), False)):
+        for velho in S_g.rglob("*.log"):
+            velho.unlink()
+        gravar(S_g, "x", (AGORA_M + deslocamento).strftime("%Y%m%d-%H%M%S"), log_novo({"woocommerce": "11.3.1"}))
+        b_g = deriva.carregar_base(S_g, agora=AGORA_M)
+        checar((b_g["aplicacoes"] == 1) is vale and (b_g["avisos"] == []) is vale and (vale or any("futuro" in a for a in b_g["avisos"])),
+               f"log {deslocamento} à frente do relógio {'vale' if vale else 'não vale, com aviso de futuro'}: {b_g['aplicacoes']} {b_g['avisos']}")
+finally:
+    shutil.rmtree(S_g, ignore_errors=True)
+
+# (h) o `agora` que o chamador passa vale também para a base lida sob a trava: com o relógio em 2000, um log de 2020 está no futuro (ignorado, com
+#     aviso) e o item é adotado sem linha de base. Se a base voltasse ao relógio real, o log valeria e a resposta seria "já confere".
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp)
+    gravar(S, "a", "20200101-120000", log_novo({"woocommerce": "11.3.1"}))
+    msgs_h = deriva.aceitar(S, INV_WOO_1131, POLITICA, ["woocommerce"], dt.datetime(2000, 1, 1, 0, 0, 0))
+    checar(any("adotado em 11.3.1" in m for m in msgs_h) and any("futuro" in m for m in msgs_h),
+           f"com `agora` em 2000, o log de 2020 está no futuro: ignorado, com aviso, e o item é adotado sem base: {msgs_h}")
+
+# (i) o pedido que já confere NÃO grava, e então não há o que avisar do arquivo de aceites ilegível (ele segue lá, intacto): só a linha "já confere"
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp)
+    gravar(S, "a", "20261201-120000", log_novo({"woocommerce": "11.3.1"}))
+    (S / ACEITES_NOME).write_text("{ isto nao e json")
+    msgs_i = deriva.aceitar(S, INV_WOO_1131, POLITICA, ["woocommerce"], AGORA_M)
+    checar(len(msgs_i) == 1 and "já confere" in msgs_i[0] and not any(m.startswith("AVISO") for m in msgs_i), f"sem gravação, só a linha de 'já confere' e nenhum AVISO: {msgs_i}")
+    checar((S / ACEITES_NOME).read_text() == "{ isto nao e json", "o arquivo ilegível não é tocado quando nada muda")
+
+# (j) o aviso "removido do arquivo" é só do arquivo de aceites: o aviso de um LOG no futuro não diz que foi removido de lugar nenhum
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp)
+    gravar(S, "ok", "20261201-120000", log_novo({"woocommerce": "11.3.0"}))
+    gravar(S, "futuro", "20991231-235959", log_novo({"woocommerce": "99.0.0"}))
+    (S / ACEITES_NOME).write_text(json.dumps({"aceites": {"megamenu": {"tipo": "plugin", "versao": "9.9.9", "antes": None, "aceito_em": "2099-01-01T00:00:00Z"}}}))
+    msgs_j = deriva.aceitar(S, INV_WOO_1131, POLITICA, ["woocommerce"], AGORA_M)
+    av_log_j = [m for m in msgs_j if m.startswith("AVISO") and "20991231-235959" in m]
+    av_aceite_j = [m for m in msgs_j if m.startswith("AVISO") and "megamenu" in m]
+    checar(len(av_log_j) == 1 and "removid" not in av_log_j[0], f"o aviso do log no futuro não diz que algo foi removido do arquivo de aceites: {av_log_j}")
+    checar(len(av_aceite_j) == 1 and "removid" in av_aceite_j[0], f"o aviso do aceite no futuro diz que foi removido do arquivo: {av_aceite_j}")
+
+# (k) os limites das listas de nomes nos avisos: no máximo 5, e as reticências só quando ficou algum de fora
+nomes_k = [f"Aa{i}" for i in range(1, 8)]  # maiúscula não é slug: sete itens descartados do formato novo
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp)
+    gravar(S, "a", "20261201-120000", log_novo({**{n: "1.0.0" for n in nomes_k}, "woocommerce": "11.3.1"}))
+    b_k = deriva.carregar_base(S, agora=AGORA_M)
+    av_k = [a for a in b_k["avisos"] if "descartado" in a]
+    checar(sorted(b_k["itens"]) == ["woocommerce"] and len(av_k) == 1 and "7 item(ns)" in av_k[0] and all(n in av_k[0] for n in nomes_k[:5]) and not any(n in av_k[0] for n in nomes_k[5:]),
+           f"o aviso dos itens descartados diz 7 e lista só os 5 primeiros nomes: {b_k['avisos']}")
+if os.geteuid() != 0:
+    def avisos_de_pastas(n: int) -> tuple[list[str], list[str]]:
+        with tempfile.TemporaryDirectory() as tmp_p:
+            S_p = pathlib.Path(tmp_p)
+            nomes_p = [f"pasta-ilegivel-{i}" for i in range(1, n + 1)]
+            for nome_p in nomes_p:
+                (S_p / nome_p).mkdir()
+            for nome_p in nomes_p:
+                (S_p / nome_p).chmod(0)
+            try:
+                b_p = deriva.carregar_base(S_p, agora=AGORA_M)
+            finally:
+                for nome_p in nomes_p:
+                    (S_p / nome_p).chmod(0o755)
+        return nomes_p, [a for a in b_p["avisos"] if "ilegível" in a and "não conta" in a]
+    nomes6, av6 = avisos_de_pastas(6)
+    checar(len(av6) == 1 and "6 pasta(s)" in av6[0] and all(n in av6[0] for n in nomes6[:5]) and nomes6[5] not in av6[0] and "…" in av6[0],
+           f"com 6 pastas ilegíveis o aviso lista só as 5 primeiras e as reticências: {av6}")
+    nomes5, av5 = avisos_de_pastas(5)
+    checar(len(av5) == 1 and "5 pasta(s)" in av5[0] and all(n in av5[0] for n in nomes5) and "…" not in av5[0],
+           f"com exatamente 5 pastas ilegíveis o aviso lista as 5 e não tem reticências (nada ficou de fora): {av5}")
+
+# (l) a trava é EXCLUSIVA: com ela tomada em modo COMPARTILHADO por outro processo, o `aceitar` espera. Uma trava compartilhada deixaria duas execuções
+#     lerem e gravarem ao mesmo tempo (o teste L7 só segura a trava exclusiva, e uma compartilhada também espera contra ela: não distingue as duas).
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp) / "saidas"
+    S.mkdir()
+    entrada_l = pathlib.Path(tmp) / "inv.json"
+    entrada_l.write_text(json.dumps({"plugins": [{"name": "woocommerce", "status": "active", "version": "9.9.9", "update": "none", "update_version": "", "auto_update": "off"}]}))
+    cmd_l = [sys.executable, "-I", str(RAIZ / "scripts/plugins/deriva.py"), "aceitar", "--saidas", str(S), "--entrada", str(entrada_l), "--slugs", "woocommerce"]
+    fd_l = os.open(S / deriva.TRAVA, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd_l, fcntl.LOCK_SH)
+    proc_l = subprocess.Popen(cmd_l, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        try:
+            proc_l.wait(timeout=3)
+            falhas.append("aceitar terminou com a trava tomada em modo compartilhado por outro processo: a trava não é exclusiva")
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        fcntl.flock(fd_l, fcntl.LOCK_UN)
+        os.close(fd_l)
+    proc_l.communicate(timeout=60)
+    checar(proc_l.returncode == 0, f"solta a trava, o aceitar termina (rc={proc_l.returncode})")
+
+# (m) o tipo do arquivo se confere no DESCRITOR já aberto (`fstat`), e não no nome: uma troca do nome entre o `open` e a conferência não engana. É o
+#     motivo documentado do `fstat`. (a) abre um arquivo regular e o nome vira um FIFO: vale o descritor (regular), e é lido. (b) abre um FIFO e o
+#     nome vira arquivo regular: vale o descritor (FIFO), e é recusado.
+with tempfile.TemporaryDirectory() as tmp:
+    alvo = pathlib.Path(tmp) / "log"
+    open_real = os.open
+
+    def troca_depois_do_open(vira_fifo: bool):
+        def abrir_e_trocar(caminho, flags, *a, **k):
+            fd_m = open_real(caminho, flags, *a, **k)
+            if str(caminho) == str(alvo):
+                os.unlink(alvo)
+                if vira_fifo:
+                    os.mkfifo(alvo)
+                else:
+                    alvo.write_text("trocado\n")
+            return fd_m
+        return abrir_e_trocar
+
+    alvo.write_text("conteudo\n")
+    os.open = troca_depois_do_open(True)
+    try:
+        dados_m, motivo_m = deriva._ler_regular(alvo, 1000)
+    finally:
+        os.open = open_real
+    checar(dados_m == b"conteudo\n" and not motivo_m, f"(a) o descritor aberto é regular e é lido, mesmo com o nome trocado por um FIFO: {dados_m!r} {motivo_m!r}")
+    os.unlink(alvo)
+    os.mkfifo(alvo)
+    os.open = troca_depois_do_open(False)
+    try:
+        dados_m, motivo_m = deriva._ler_regular(alvo, 1000)
+    finally:
+        os.open = open_real
+    checar(motivo_m == "não é arquivo regular", f"(b) o descritor aberto é um FIFO e é recusado, mesmo com o nome trocado por arquivo regular: {dados_m!r} {motivo_m!r}")
+
+# (n) com um motivo de recusa, o log NÃO vale, mesmo que a leitura tenha devolvido bytes que parecem um log. Hoje as duas guardas se encobrem (a recusa devolve
+#     bytes vazios, e um texto vazio também não tem `@@STATUS`), então só um `_ler_regular` que devolve os dois ao mesmo tempo mostra que a primeira guarda existe
+#     e vale por si: é a defesa que sobra no dia em que a leitura passar a devolver algo junto do motivo.
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp)
+    LOG_VALIDO = log_novo({"woocommerce": "11.3.1"})
+    gravar(S, "a", "20261201-120000", LOG_VALIDO)
+    ler_regular_real = deriva._ler_regular
+    deriva._ler_regular = lambda arq, limite: (LOG_VALIDO.encode("utf-8"), "não é arquivo regular")
+    try:
+        b_n = deriva.carregar_base(S, agora=AGORA_M)
+    finally:
+        deriva._ler_regular = ler_regular_real
+    checar(b_n["aplicacoes"] == 0 and b_n["itens"] == {} and any("não é arquivo regular, ignorado" in a for a in b_n["avisos"]),
+           f"com um motivo de recusa o log não vale (nem a aplicação, nem o item), e vira aviso: {b_n['aplicacoes']} {sorted(b_n['itens'])} {b_n['avisos']}")
+    b_n2 = deriva.carregar_base(S, agora=AGORA_M)
+    checar(b_n2["aplicacoes"] == 1 and "woocommerce" in b_n2["itens"], f"controle: com a leitura real o mesmo log vale: {b_n2['aplicacoes']} {sorted(b_n2['itens'])}")
 
 if falhas:
     print("FAIL:")
