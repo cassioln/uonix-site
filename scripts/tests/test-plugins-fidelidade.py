@@ -135,6 +135,39 @@ for rotulo, caminho in (("acentuado", "themes/kadence-child/ação.php"), ("espa
 checar(fidelidade.ler_manifesto(f"{h('k')}  themes/kadence-child/ok.php\n{h('z')}  mu-plugins/uonix-local/\x1b[31m.php\n") == {"themes/kadence-child/ok.php": h("k")},
        "nome estranho fora do escopo gerenciado é ignorado, e não recusa a leitura")
 
+# O servidor conta as linhas do manifesto pela quebra de linha (`awk NR`: só `\n` separa), e o Python as separava com `str.splitlines()`, que
+# também parte em U+2028, U+2029, U+0085 (NEL), VT, FF, FS, GS e RS. Um arquivo com um deles no nome virava duas "linhas", a segunda
+# não era de manifesto, e a leitura INTEIRA era recusada ("manifesto incompleto: 3 linhas lidas de 2"), mesmo com o nome FORA do escopo
+# gerenciado (o `uonix-local` do servidor) e mesmo sem nomear o arquivo. A divisão é a do servidor, e quem decide é o filtro de escopo e a
+# regra do nome. Cada separador tem o seu caso, no escopo e fora dele.
+SEPARADORES = (("U+2028", "\u2028"), ("U+2029", "\u2029"), ("NEL U+0085", "\u0085"), ("VT", "\x0b"), ("FF", "\x0c"),
+               ("FS", "\x1c"), ("GS", "\x1d"), ("RS", "\x1e"), ("CR solto", "\r"))
+OK_LINHA = f"{h('k')}  themes/kadence-child/ok.php\n"
+for rotulo, sep in SEPARADORES:
+    fora = f"{OK_LINHA}{h('z')}  mu-plugins/uonix-local/a{sep}b.php\n"
+    try:
+        lido = fidelidade.ler_manifesto(fora)
+        checar(lido == {"themes/kadence-child/ok.php": h("k")}, f"[{rotulo}] nome fora do escopo com o separador: o resto vale e o nome é ignorado: {lido}")
+    except fidelidade.FidelidadeInvalida as erro:
+        falhas.append(f"[{rotulo}] nome FORA do escopo gerenciado com o separador no meio não pode recusar a leitura inteira: {str(erro)[:160]}")
+    dentro = f"{OK_LINHA}{h('z')}  themes/kadence-child/a{sep}b.php\n"
+    try:
+        fidelidade.ler_manifesto(dentro)
+        falhas.append(f"[{rotulo}] nome DENTRO do escopo com o separador deveria ser recusado")
+    except fidelidade.FidelidadeInvalida as erro:
+        checar("nome" in str(erro) and "linha que não é de manifesto" not in str(erro),
+               f"[{rotulo}] a recusa é a do NOME (e não a de 'linha que não é de manifesto', que manda procurar conexão cortada): {str(erro)[:200]}")
+# controle: o CRLF de uma saída que passou por um terminal continua sendo uma quebra só, e a linha vazia no meio não conta
+checar(fidelidade.ler_manifesto(f"{h('k')}  themes/kadence-child/ok.php\r\n\r\n{h('z')}  mu-plugins/uonix-core.php\r\n")
+       == {"themes/kadence-child/ok.php": h("k"), "mu-plugins/uonix-core.php": h("z")}, "controle: CRLF continua sendo uma quebra de linha só")
+
+# `linhas_do_servidor` direto: é a divisão que o servidor faz (só `\n` separa; a quebra do FIM não abre uma linha nova; o `\r` de CRLF não faz parte da
+# linha). Os leitores filtram a linha em branco, então uma quebra final a mais não mudaria a leitura, e só um teste direto fixa o contrato.
+for texto_l, esperado_l in (("", []), ("\n", [""]), ("a", ["a"]), ("a\n", ["a"]), ("a\n\n", ["a", ""]), ("a\nb\n", ["a", "b"]), ("a\r\nb\r\n", ["a", "b"]),
+                            ("a\r", ["a"]), ("a\r\r\n", ["a\r"]), ("a\u2028b\n", ["a\u2028b"]), ("a\x0bb\x0cc\x1cd\n", ["a\x0bb\x0cc\x1cd"])):
+    checar(fidelidade.linhas_do_servidor(texto_l) == esperado_l,
+           f"linhas_do_servidor({texto_l!r}) deveria ser {esperado_l!r}: {fidelidade.linhas_do_servidor(texto_l)!r}")
+
 # --------------------------------------------------------------------------- #
 # 3. comparação: nomeia o que diverge, nos dois sentidos
 # --------------------------------------------------------------------------- #
@@ -470,6 +503,47 @@ checar(r.returncode == 0 and r.stdout.strip() == bruto_igual.strip(), f"CLI extr
 r = subprocess.run([sys.executable, str(RAIZ / "scripts/plugins/fidelidade.py"), "extrair"], input=ssh_ok(total=3), capture_output=True, text=True)
 checar(r.returncode == 2 and r.stdout == "" and "incompleto" in r.stderr, f"CLI extrair com total errado deveria sair 2 sem imprimir nada (rc={r.returncode}): {r.stdout!r} {r.stderr}")
 
+# 10c. As quebras de linha da resposta são as do servidor (só `\n`, ou `\r\n`): um separador de `str.splitlines()` dentro de um nome não
+#      parte a linha, e o total (contado pelo `awk NR`) bate com as linhas lidas.
+for rotulo, sep in SEPARADORES:
+    dois = f"{OK_LINHA}{h('z')}  mu-plugins/uonix-local/a{sep}b.php\n"
+    try:
+        util = fidelidade.extrair_manifesto(ssh_ok(manifesto=dois, total=2))
+        checar(util == dois.rstrip("\n"), f"[{rotulo}] extrair deveria devolver as DUAS linhas do servidor, sem partir a do nome: {util!r}")
+    except fidelidade.FidelidadeInvalida as erro:
+        falhas.append(f"[{rotulo}] extrair: o total 2 do servidor bate com as 2 linhas; separador dentro do nome não pode virar 'incompleto': {str(erro)[:160]}")
+# controle: a resposta com `\r\n` no lugar de `\n` (passou por um terminal) continua sendo lida inteira
+crlf = ssh_ok().replace("\n", "\r\n")
+checar(fidelidade.ler_manifesto(fidelidade.extrair_manifesto(crlf)) == ENS, "controle: a resposta com CRLF é lida igual à com LF")
+
+# 10d. `@@MANIFESTO` repetido ou fora de ordem, em `extrair_manifesto` (a leitura do `aplicar-producao`). Vale o ÚLTIMO marcador e o primeiro
+#      total DEPOIS dele; um total que só aparece antes do marcador não vale. Uma saída com um bloco falso antes do real, ou dois blocos
+#      completos, não mistura os dois nem lê o primeiro: o servidor imprime um bloco só, e o que vier depois do último marcador é o que ele
+#      mediu por último. A escolha é fixada aqui para que uma troca por "o primeiro marcador" reprove. O `ler_saida.separar` é OUTRO leitor, com
+#      regras um pouco mais frouxas (aceita o total antes do manifesto e dois blocos): a diferença entre os dois é a issue #499, e este teste
+#      não afirma que eles concordam.
+FALSA = f"{h('f')}  themes/kadence-child/falso.php\n"
+N_BRUTO = len([l for l in bruto_igual.splitlines() if l.strip()])   # as 5 do escopo e as 2 de fora dele
+duplo = f"JANELA-ABERTA\n@@MANIFESTO\n{FALSA}@@MANIFESTO_TOTAL\n1\n@@MANIFESTO\n{bruto_igual}@@MANIFESTO_TOTAL\n{N_BRUTO}\n"
+checar(fidelidade.extrair_manifesto(duplo) == bruto_igual.rstrip("\n"),
+       f"com dois blocos, vale o último marcador e o seu total (o bloco falso antes do real não entra): {fidelidade.extrair_manifesto(duplo)[:120]!r}")
+duplo_inverso = f"JANELA-ABERTA\n@@MANIFESTO\n{bruto_igual}@@MANIFESTO_TOTAL\n{N_BRUTO}\n@@MANIFESTO\n{FALSA}@@MANIFESTO_TOTAL\n1\n"
+checar(fidelidade.extrair_manifesto(duplo_inverso) == FALSA.rstrip("\n"),
+       f"o ÚLTIMO bloco vale mesmo quando é o falso: a escolha é fixa e não depende de qual parece certo: {fidelidade.extrair_manifesto(duplo_inverso)[:120]!r}")
+for rotulo, texto in (
+    ("total ANTES do marcador, nenhum depois", f"JANELA-ABERTA\n@@MANIFESTO_TOTAL\n{N_BRUTO}\n@@MANIFESTO\n{bruto_igual}"),
+    ("total negativo", ssh_ok(total="-1")),
+    ("total com sinal de mais", ssh_ok(total=f"+{N_BRUTO}")),
+    ("marcador do total sem linha seguinte", f"JANELA-ABERTA\n@@MANIFESTO\n{bruto_igual}@@MANIFESTO_TOTAL\n"),
+    ("marcador do total sem NENHUMA linha depois", f"JANELA-ABERTA\n@@MANIFESTO\n{bruto_igual}@@MANIFESTO_TOTAL"),
+    ("marcador do manifesto colado em outra palavra", f"JANELA-ABERTA\n@@MANIFESTOS\n{bruto_igual}@@MANIFESTO_TOTAL\n{N_BRUTO}\n"),
+):
+    try:
+        fidelidade.extrair_manifesto(texto)
+        falhas.append(f"extrair [{rotulo}] deveria ser recusado")
+    except fidelidade.FidelidadeInvalida:
+        pass
+
 # --------------------------------------------------------------------------- #
 # 11. ler_saida.py: a leitura de produção traz o ambiente e o manifesto, sem nunca derrubar o inventário
 # --------------------------------------------------------------------------- #
@@ -584,6 +658,21 @@ for total in ("²", "①", "٣", "１", "9" * 10, "9" * 5000):
     checar(len(str(prod.get("erro", ""))) < 300 and "total" in str(prod.get("erro", "")),
            f"ler_saida, total {rotulo!r}: o erro guardado deveria ser curto e falar do total: {str(prod.get('erro'))[:200]!r}")
 
+# b2) o total com MAIS DE UM dígito vale como número inteiro: 12 linhas com total `12` valem, e `13` ou `2` (o último algarismo de `12`) não. Todos os
+#     outros totais destes testes têm um dígito só (ou são recusados antes), e uma leitura que olhasse só o último algarismo passava em todos.
+DOZE = "".join(f"{h(f'arquivo {i}')}  themes/kadence-child/arquivo-{i:02d}.php\n" for i in range(12))
+DUAS = DOZE.splitlines(keepends=True)[:2]
+for total, linhas_em, vale in (("12", DOZE, True), ("13", DOZE, False), ("2", DOZE, False), ("012", DOZE, True), ("12", "".join(DUAS), False), ("22", DOZE, False)):
+    rotulo = f"total {total} com {len(linhas_em.splitlines())} linhas"
+    try:
+        lido = fidelidade.ler_manifesto(fidelidade.extrair_manifesto(ssh_ok(manifesto=linhas_em, total=total)))
+        checar(vale and len(lido) == len(linhas_em.splitlines()), f"extrair_manifesto, {rotulo}: {'vale' if vale else 'deveria ser recusado'}: {len(lido)} arquivos")
+    except fidelidade.FidelidadeInvalida:
+        checar(not vale, f"extrair_manifesto, {rotulo}: deveria valer e foi recusado")
+    prod = ler_saida.separar(com(manifesto=linhas_em, total=total))["producao"]
+    checar(("manifesto" in prod) is vale and (vale or "erro" in prod) and (not vale or len(prod["manifesto"]) == 12),
+           f"ler_saida, {rotulo}: {'vale' if vale else 'guarda o erro e nenhum manifesto'}: {str(prod)[:160]}")
+
 with tempfile.TemporaryDirectory() as tmp:
     t = pathlib.Path(tmp)
     lock_arq = t / "lock.json"
@@ -606,6 +695,58 @@ with tempfile.TemporaryDirectory() as tmp:
         checar(not destino.exists() and destino.with_name(destino.name + ".bruto.txt").exists(),
                f"ler_saida.py [{locale}]: sem inventário gravado e com a saída bruta guardada: {sorted(p.name for p in t.iterdir())}")
         checar(b"UTF-8" in r.stderr or b"utf-8" in r.stderr, f"ler_saida.py [{locale}]: a mensagem deveria dizer que a saída não é texto UTF-8: {r.stderr[-240:]!r}")
+        checar(destino.with_name(destino.name + ".bruto.txt").read_bytes() == LEITURA_BYTE_RUIM,
+               f"ler_saida.py [{locale}]: a saída bruta guardada tem de ser byte a byte a que chegou (o `\\xff` não pode virar U+FFFD nem sumir)")
+
+    # e) UTF-8 VÁLIDO que o locale não representa. O `destino.write_text(...)` gravava com a codificação do locale: com um nome como
+    #    `日本.php` (imprimível, abaixo de 200 caracteres, aceito pelo manifesto) e um locale ASCII ou latin-1, o `ensure_ascii=False` levantava
+    #    UnicodeEncodeError (traceback, saída 1, e nem o `.bruto.txt`). O inventário que a esteira lê de volta é JSON, e JSON é UTF-8: gravar e ler
+    #    em UTF-8, qualquer que seja o locale. O par substituto solitário (`"\ud800"`, que o `json.loads` aceita) não é UTF-8 e também não pode
+    #    derrubar a gravação: sai escapado. Locales medidos: o normal, o ASCII forçado (sem coerção de locale e sem modo UTF-8) e o ISO8859-1,
+    #    em quem estiver rodando o teste (3.9 e 3.14 localmente).
+    JAPONES = f"{h('a')}  themes/kadence-child/日本.php\n"
+    PLUG_PAR = PLUG.replace("bnfw", "\\ud800x")
+    saida_japonesa = (BASE + f"@@MANIFESTO\n{JAPONES}@@MANIFESTO_TOTAL\n1\n@@FIM\n").encode("utf-8")
+    saida_par = (f"@@PLUGINS\n{PLUG_PAR}\n@@TEMAS\n{TEMA}\n@@FIM\n").encode("utf-8")
+    ambientes = (("locale normal", {}),
+                 ("ASCII forçado", {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}),
+                 ("ISO8859-1", {"LC_ALL": "en_US.ISO8859-1", "LANG": "en_US.ISO8859-1", "PYTHONUTF8": "0"}))
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith(("LC_", "LANG", "PYTHON"))}
+    for rotulo_loc, extra_loc in ambientes:
+        for rotulo_ent, entrada_e in (("nome japonês no manifesto", saida_japonesa), ("par substituto no nome do plugin", saida_par)):
+            destino = t / f"inv-e-{rotulo_loc.split()[0]}-{rotulo_ent.split()[0]}.json"
+            r = subprocess.run([sys.executable, ler_py, str(destino)], input=entrada_e, capture_output=True, env={**base_env, **extra_loc})
+            sem_traceback(r, f"ler_saida.py [{rotulo_loc}] com {rotulo_ent}", (0,))
+            if r.returncode == 0 and destino.exists():
+                gravado = json.loads(destino.read_text(encoding="utf-8"))
+                if "japonês" in rotulo_ent:
+                    checar(gravado.get("producao", {}).get("manifesto") == {"themes/kadence-child/日本.php": h("a")},
+                           f"[{rotulo_loc}] o nome japonês chega ao inventário íntegro: {gravado.get('producao')}")
+                else:
+                    checar(len(gravado["plugins"]) == 1 and gravado["plugins"][0]["name"].startswith("\ud800")
+                           or len(gravado["plugins"]) == 1 and "\\ud800" in destino.read_text(encoding="utf-8"),
+                           f"[{rotulo_loc}] o plugin de nome com par substituto chega ao inventário (escapado, não perdido): {destino.read_text(encoding='utf-8')[:160]!r}")
+            else:
+                checar(False, f"ler_saida.py [{rotulo_loc}] com {rotulo_ent}: deveria gravar o inventário (rc={r.returncode}, existe={destino.exists()}): {r.stderr[-200:]!r}")
+
+    # f) a divisão em linhas é a do servidor (`\n`): um separador do `str.splitlines()` dentro de um nome não parte a linha e não faz o total
+    #    bater errado. Fora do escopo gerenciado o nome é ignorado, e a leitura vale; dentro dele, a recusa nomeia o NOME.
+    for rotulo_sep, sep in SEPARADORES:
+        destino = t / f"inv-f-{rotulo_sep.split()[0].replace('+', '')}.json"
+        fora = f"{h('a')}  themes/kadence-child/a.php\n{h('b')}  mu-plugins/uonix-local/a{sep}b.php\n"
+        r = subprocess.run([sys.executable, ler_py, str(destino)], input=(BASE + f"@@MANIFESTO\n{fora}@@MANIFESTO_TOTAL\n2\n@@FIM\n").encode(),
+                           capture_output=True, env=base_env)
+        gravado = json.loads(destino.read_text(encoding="utf-8")) if destino.exists() else {}
+        checar(r.returncode == 0 and gravado.get("producao", {}).get("manifesto") == {"themes/kadence-child/a.php": h("a")},
+               f"ler_saida [{rotulo_sep}] nome fora do escopo: a leitura vale e o nome é ignorado: {gravado.get('producao')} rc={r.returncode}")
+        destino.unlink(missing_ok=True)
+        dentro = f"{h('a')}  themes/kadence-child/a.php\n{h('b')}  themes/kadence-child/a{sep}b.php\n"
+        r = subprocess.run([sys.executable, ler_py, str(destino)], input=(BASE + f"@@MANIFESTO\n{dentro}@@MANIFESTO_TOTAL\n2\n@@FIM\n").encode(),
+                           capture_output=True, env=base_env)
+        gravado = json.loads(destino.read_text(encoding="utf-8")) if destino.exists() else {}
+        erro_g = str(gravado.get("producao", {}).get("erro", ""))
+        checar(r.returncode == 0 and "manifesto" not in gravado.get("producao", {}) and "nome" in erro_g and "incompleto" not in erro_g,
+               f"ler_saida [{rotulo_sep}] nome DENTRO do escopo: o motivo guardado é o do nome, e não 'incompleto': {gravado.get('producao')}")
 
 # --------------------------------------------------------------------------- #
 # 12. o comando remoto da leitura de produção, executado de verdade (bash, find e sha256sum reais), com
@@ -842,6 +983,86 @@ with tempfile.TemporaryDirectory() as tmp:
     checar("backup do banco" in r.stdout and "AVISO" in r.stdout, f"lock antigo sem manifesto na resposta deveria seguir com aviso: {r.stdout[-300:]} {r.stderr[-200:]}")
     r = aplicar(lock_com(..., gerado=agora), bruto_igual)
     checar("backup do banco" in r.stdout and "AVISO" in r.stdout, f"lock antigo deveria chegar ao backup com aviso: {r.stdout[-300:]}")
+
+    # h) a função REAL `sondar_janela_e_ler_codigo`, sem substituí-la: `ssh` e `sshpass` falsos no PATH registram cada conexão e devolvem a resposta
+    #    pronta. Todos os casos acima trocam a função por um `cat`, então nada executava a função de verdade: tirar a leitura do manifesto da conexão
+    #    (só `echo JANELA-ABERTA`), esquecer de imprimir a resposta ou abrir uma SEGUNDA conexão (a Locaweb conta conexões) ficava verde. Aqui o `ssh`
+    #    falso grava um arquivo por chamada: a sonda tem de fazer UMA, com o comando que leva JANELA-ABERTA e o manifesto, e a resposta dele chega ao
+    #    `fidelidade.py` e ao backup. `backup-remote-database.sh` e o job também são falsos (o backup só prova que foi alcançado).
+    falso = pathlib.Path(tmp) / "falso"
+    falso.mkdir()
+    (falso / "ssh").write_text(f"""#!/usr/bin/env bash
+n=$(ls "{falso}"/conexao-* 2>/dev/null | wc -l | tr -d ' ')
+printf '%s\\0' "$@" > "{falso}/conexao-$((n + 1))"
+case "${{FALSO_MODO:-ok}}" in
+  ok) cat "{falso}/resposta" ;;
+  mudo) exit 255 ;;
+esac
+""")
+    (falso / "sshpass").write_text('#!/usr/bin/env bash\n[ "${1:-}" = "-e" ] && shift\nexec "$@"\n')
+    for nome_fake in ("ssh", "sshpass"):
+        (falso / nome_fake).chmod(0o755)
+    senha_h, hosts_h = pathlib.Path(tmp) / "senha", pathlib.Path(tmp) / "known-hosts"
+    senha_h.write_text("senha-de-teste\n")
+    hosts_h.write_text("host-de-teste ssh-ed25519 AAAA\n")
+    senha_h.chmod(0o600)
+    hosts_h.chmod(0o600)
+    # O diretório dos sockets do ssh fica em /tmp com nome curto: o transporte recusa um ControlPath com mais de 100 bytes, e o TMPDIR do macOS
+    # é comprido. Não é o `tmp` do teste (que some ao fim), e sim uma pasta própria, apagada no `finally` abaixo.
+    ctl = pathlib.Path(tempfile.mkdtemp(prefix="uxf-", dir="/tmp"))
+    fake_backup = pathlib.Path(tmp) / "raiz-falsa"
+    (fake_backup / "scripts").mkdir(parents=True)
+    # O backup falso só registra que foi chamado: o teste para ali. O resto de cmd_aplicar_producao não roda.
+    env_real = {**env, "PATH": f"{falso}:{os.environ['PATH']}", "LOCAWEB_SSH_HOST": "host-de-teste", "LOCAWEB_SSH_PORT": "22",
+                "LOCAWEB_SSH_USER": "usuario", "LOCAWEB_SSH_PASSWORD_FILE": str(senha_h), "LOCAWEB_SSH_KNOWN_HOSTS_FILE": str(hosts_h),
+                "UONIX_SSH_CONTROL_DIR": str(ctl), "UONIX_TRANSPORT_RETRY_DELAY": "0", "UONIX_PLUGINS_LIMITE_SONDA": "20"}
+    backup_chamado = pathlib.Path(tmp) / "backup-chamado"
+
+    def aplicar_real(lock_corpo: dict, resposta: str, modo: str = "ok"):
+        for velho in falso.glob("conexao-*"):
+            velho.unlink()
+        backup_chamado.unlink(missing_ok=True)
+        (falso / "resposta").write_text(resposta)
+        arq.write_text(json.dumps(lock_corpo, ensure_ascii=False, indent=1))
+        # `com_vigia` mata `ssh` por padrão de nome; o `cmd_aplicar_producao` real chama `backup-remote-database.sh`, que aqui é uma função
+        # que registra e falha logo (a conferência já passou ou recusou antes dele: é o que o teste quer ver).
+        roteiro = (f'UONIX_ATUALIZAR_BIBLIOTECA=1 source "{ATUALIZAR}"; '
+                   f'com_vigia() {{ shift; "$@"; }}; '
+                   f'bash() {{ if [ "$1" = "{RAIZ}/scripts/backup-remote-database.sh" ]; then touch "{backup_chamado}"; return 1; fi; command bash "$@"; }}; '
+                   f'cmd_aplicar_producao --lock="{arq}" --confirmacao="ATUALIZAR PROD {lock_corpo["sha256"][:12]}"')
+        r = subprocess.run(["bash", "-c", roteiro], capture_output=True, text=True, env={**env_real, "FALSO_MODO": modo}, timeout=120)
+        todas = [c.read_bytes().split(b"\0")[:-1] for c in sorted(falso.glob("conexao-*"))]
+        # `uonix_transport_close_master` roda `ssh -O exit`, que só fala com o socket LOCAL do master e não abre conexão no servidor: não é
+        # uma conexão de dados. O que a Locaweb conta (e o que a afirmação limita a UMA) são as chamadas SEM `-O`.
+        dados = [a for a in todas if b"-O" not in a]
+        controle = [a for a in todas if b"-O" in a]
+        checar(len(controle) <= 1 and all(b"exit" in a for a in controle), f"o único ssh de controle é o `-O exit` que fecha o master: {controle}")
+        return r, dados
+
+    try:
+        r, conexoes = aplicar_real(lock_com(ok, gerado=agora), bruto_ssh := ssh_ok(bruto_igual))
+        checar(len(conexoes) == 1, f"a sonda da janela e a leitura do código são UMA conexão (a Locaweb conta conexões): {len(conexoes)} chamadas de ssh")
+        if conexoes:
+            comando_enviado = conexoes[0][-1].decode(errors="replace")
+            checar(comando_enviado.startswith("echo JANELA-ABERTA;") and "@@MANIFESTO" in comando_enviado and "find themes/kadence-child mu-plugins" in comando_enviado
+                   and "sha256sum" in comando_enviado, f"a conexão leva a sonda E a leitura do manifesto no mesmo comando: {comando_enviado[:200]!r}")
+            checar(any(a.endswith(b"@host-de-teste") for a in conexoes[0]) and b"usuario@host-de-teste" in conexoes[0],
+                   f"a conexão é a de produção (usuário e host do ambiente): {[a[:40] for a in conexoes[0]]}")
+        checar("janela aberta" in r.stdout and "igual ao do ensaio" in r.stdout and backup_chamado.exists(),
+               f"a resposta da conexão chega à conferência e, passando, ao backup (rc={r.returncode}): {r.stdout[-300:]!r} {r.stderr[-200:]!r}")
+        # a resposta que NÃO traz o manifesto (conexão que cortou) para na conferência, e o backup não é alcançado
+        r, conexoes = aplicar_real(lock_com(ok, gerado=agora), f"JANELA-ABERTA\n@@MANIFESTO\n{bruto_igual}")
+        checar(r.returncode == 30 and "manifesto" in r.stderr and not backup_chamado.exists() and len(conexoes) == 1,
+               f"manifesto cortado: saída 30, sem backup, uma conexão só (rc={r.returncode}): {r.stderr[-200:]!r}")
+        # produção que mudou: 30, com o motivo, sem backup
+        r, conexoes = aplicar_real(lock_com(ok, gerado=agora), ssh_ok(mudou))
+        checar(r.returncode == 30 and "mudou desde o ensaio" in r.stderr and not backup_chamado.exists(), f"produção mudou: 30, sem backup (rc={r.returncode}): {r.stderr[-200:]!r}")
+        # janela fechada de verdade: o `ssh` sai com erro e não imprime nada. Não é "manifesto cortado": é a janela
+        r, conexoes = aplicar_real(lock_com(ok, gerado=agora), "", modo="mudo")
+        checar(r.returncode == 30 and "janela SSH" in r.stderr and not backup_chamado.exists() and len(conexoes) >= 1,
+               f"janela fechada: 30 com a mensagem da janela, sem backup (rc={r.returncode}): {r.stderr[-200:]!r}")
+    finally:
+        shutil.rmtree(ctl, ignore_errors=True)
 
     # g) a sonda é UMA conexão: o aplicar não chama mais a sonda sozinha (sondar_janela) antes da leitura
     fonte = pathlib.Path(ATUALIZAR).read_text()

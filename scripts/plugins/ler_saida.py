@@ -26,7 +26,7 @@ import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fidelidade import FidelidadeInvalida, ler_ambiente, ler_manifesto, ler_total  # noqa: E402
+from fidelidade import FidelidadeInvalida, ler_ambiente, ler_manifesto, ler_total, linhas_do_servidor  # noqa: E402
 
 
 class SaidaInvalida(ValueError):
@@ -36,7 +36,8 @@ class SaidaInvalida(ValueError):
 def separar(texto: str) -> dict:
     partes: dict[str, list[str]] = {}
     atual = None
-    for linha in texto.splitlines():
+    # As linhas são as do servidor (só `\n`): um separador do `str.splitlines()` dentro de um nome (U+2028, NEL, VT...) não parte a linha.
+    for linha in linhas_do_servidor(texto):
         if linha.startswith("@@"):
             atual = linha[2:].strip()
             partes[atual] = []
@@ -144,7 +145,12 @@ def main(argv: list[str]) -> int:
         bruto.write_bytes(entrada)
         print(f"Erro: saída de produção inválida ({erro}). Saída bruta em {bruto}", file=sys.stderr)
         return 1
-    destino.write_text(json.dumps(dados, ensure_ascii=False, indent=1) + "\n")
+    # ASCII (`ensure_ascii=True`): o inventário é lido de volta por vários programas, cada um com o `read_text()` do locale de quem os roda.
+    # Com `ensure_ascii=False` + `write_text()`, um nome UTF-8 válido que o locale não representa (`日本.php` em locale ASCII ou latin-1)
+    # derrubava a gravação com UnicodeEncodeError (traceback, saída 1, sem `.bruto.txt`), e o par substituto solitário que o `json.loads`
+    # aceita (`"\ud800"`) derrubava até em UTF-8. Em ASCII, o arquivo é o mesmo bytes em qualquer locale, o par volta idêntico (`\ud800`) e
+    # nenhum leitor precisa mudar. Os nomes reais são ASCII; o que não for sai escapado (`\u65e5`), e o `json.loads` o devolve igual.
+    destino.write_text(json.dumps(dados, ensure_ascii=True, indent=1) + "\n", encoding="ascii")
     return 0
 
 

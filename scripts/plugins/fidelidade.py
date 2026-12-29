@@ -63,6 +63,19 @@ class FidelidadeInvalida(ValueError):
     pass
 
 
+def linhas_do_servidor(texto: str) -> list[str]:
+    """As linhas da saída de produção, divididas como o SERVIDOR as conta: só `\\n` separa (o `awk NR` do total conta registros por
+    quebra de linha), e um `\\r` no fim de uma linha (CRLF, de uma saída que passou por um terminal) não faz parte dela.
+
+    Não é `str.splitlines()`: ele também parte em U+2028, U+2029, U+0085 (NEL), VT, FF, FS, GS, RS e `\\r` solto. Um arquivo com um desses
+    no nome virava duas "linhas", a segunda não era de manifesto, e a leitura inteira era recusada como "manifesto incompleto" (3 linhas
+    lidas de 2), mesmo com o nome fora do escopo gerenciado e sem nomear o arquivo. Quem decide é o filtro de escopo e a regra do nome."""
+    partes = texto.split("\n")
+    if partes and partes[-1] == "":
+        partes.pop()  # a quebra de linha do fim não abre uma linha nova
+    return [p[:-1] if p.endswith("\r") else p for p in partes]
+
+
 # Só dígitos ASCII e até nove: `str.isdigit()` aceita "²" e "①", que `int()` recusa com ValueError, e uma cadeia
 # de milhares de dígitos passa do limite de conversão do Python.
 TOTAL = re.compile(r"[0-9]{1,9}")
@@ -104,7 +117,7 @@ def ler_manifesto(texto: str) -> dict[str, str]:
     recusada, e manifesto sem nenhum arquivo gerenciado também: uma conexão cortada não pode virar
     "sem diferença"."""
     manifesto: dict[str, str] = {}
-    for bruta in texto.splitlines():
+    for bruta in linhas_do_servidor(texto):
         if not bruta.strip():
             continue
         m = LINHA.match(bruta.rstrip("\r"))
@@ -295,7 +308,7 @@ def extrair_manifesto(saida: str) -> str:
     (que também traz `JANELA-ABERTA` e ruído de banner). O total é impresso DEPOIS da última linha e
     precisa bater com as linhas lidas: sem ele, ou com outro número, a conexão foi cortada e o manifesto
     é parcial. Devolve só as linhas do manifesto."""
-    linhas = saida.splitlines()
+    linhas = linhas_do_servidor(saida)
     if "@@MANIFESTO" not in linhas:
         raise FidelidadeInvalida("a resposta de produção não trouxe o manifesto do código gerenciado")
     inicio = len(linhas) - 1 - linhas[::-1].index("@@MANIFESTO")
