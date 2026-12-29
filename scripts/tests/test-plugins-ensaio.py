@@ -1022,6 +1022,136 @@ if hasattr(ensaio, "WPCLI_VERSAO") and hasattr(ensaio, "WPCLI_SHA512"):
         checar(lock.get("php_local") == "8.5.11", f"o lock deveria manter php_local: {lock.get('php_local')!r}")
 
 # --------------------------------------------------------------------------- #
+# 7b. o download do phar executado DE VERDADE: sh, sha512sum, mv e rm reais; só `curl` e `php` são falsos (shims
+#     num PATH de teste), para o teste decidir o que o download entrega. O teste do bloco 7 só compara trechos
+#     de texto dos comandos; aqui o que conta é o que sobra no disco depois de cada falha.
+# --------------------------------------------------------------------------- #
+class LocalReal(ensaio.Local):
+    """`_exec` roda o comando no host, sem Podman. `estourar` simula o `podman exec` que passa do tempo no meio do curl."""
+
+    def __init__(self, pasta: pathlib.Path, env: dict):
+        super().__init__(pasta)
+        self.env = env
+        self.estourar = False
+
+    def _exec(self, args, timeout=600):
+        if self.estourar and "curl" in " ".join(args):
+            pathlib.Path(ensaio.PHAR + ".novo").write_text("pedaco do download")
+            raise subprocess.TimeoutExpired(args, timeout)
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=self.env)
+
+
+CONTEUDO_PHAR = "#!/usr/bin/env php\n<?php /* phar de teste executado de verdade */"
+with tempfile.TemporaryDirectory() as tmp7b:
+    t7 = pathlib.Path(tmp7b)
+    bin7 = t7 / "bin"
+    bin7.mkdir()
+    (bin7 / "curl").write_text("""#!/bin/sh
+printf '%s\\n' "$*" >> "$CURL_LOG"
+arq=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) arq="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "${CURL_MODO:-ok}" in
+  ok) cp "$CURL_FONTE" "$arq" ;;
+  parcial) head -c 10 "$CURL_FONTE" > "$arq"; exit 18 ;;
+  falha) exit 22 ;;
+esac
+""")
+    (bin7 / "php").write_text("""#!/bin/sh
+case "$*" in
+  *"cli version"*) printf 'WP-CLI 3.0.1\\n' ;;
+  *) exit 1 ;;
+esac
+""")
+    for nome in ("curl", "php"):
+        (bin7 / nome).chmod(0o755)
+    if subprocess.run(["sh", "-c", "command -v sha512sum"], capture_output=True).returncode != 0:
+        (bin7 / "sha512sum").write_text('#!/bin/sh\nexec shasum -a 512 "$@"\n')
+        (bin7 / "sha512sum").chmod(0o755)
+    fonte_ok, fonte_ruim = t7 / "fonte-ok.phar", t7 / "fonte-adulterada.phar"
+    fonte_ok.write_text(CONTEUDO_PHAR)
+    fonte_ruim.write_text("phar adulterado, com outro conteudo")
+    phar7 = t7 / "wp-cli.phar"
+    novo7 = pathlib.Path(str(phar7) + ".novo")
+    log7 = t7 / "curl.log"
+    ANTIGO = "um phar de outra versao"
+    phar_real, sha_real7 = ensaio.PHAR, ensaio.WPCLI_SHA512
+
+    def rodar_download(modo, fonte=fonte_ok, phar_antes=ANTIGO, novo_antes=None, estourar=False):
+        """Um `preparar_wpcli` com o estado de disco `phar_antes`/`novo_antes`. Devolve (resultado ou exceção, local)."""
+        phar7.unlink(missing_ok=True)
+        novo7.unlink(missing_ok=True)
+        log7.unlink(missing_ok=True)
+        if phar_antes is not None:
+            phar7.write_text(phar_antes)
+        if novo_antes is not None:
+            novo7.write_text(novo_antes)
+        env = {**os.environ, "PATH": f"{bin7}:{os.environ['PATH']}", "CURL_MODO": modo, "CURL_FONTE": str(fonte), "CURL_LOG": str(log7)}
+        loc7 = LocalReal(t7, env)
+        loc7.estourar = estourar
+        try:
+            return loc7.preparar_wpcli(), loc7
+        except Exception as erro:  # noqa: BLE001 — o teste confere o tipo adiante
+            return erro, loc7
+
+    def chamadas_curl():
+        return len(log7.read_text().splitlines()) if log7.exists() else 0
+
+    try:
+        ensaio.PHAR = str(phar7)
+        ensaio.WPCLI_SHA512 = hashlib.sha512(CONTEUDO_PHAR.encode()).hexdigest()
+
+        # a) download certo: o phar fixado entra no lugar de uso e nada sobra
+        res, _ = rodar_download("ok")
+        checar(res == "WP-CLI 3.0.1" and phar7.read_text() == CONTEUDO_PHAR and not novo7.exists() and chamadas_curl() == 1,
+               f"download certo: phar no lugar, sem .novo, uma chamada ao curl: {res!r} novo={novo7.exists()} curl={chamadas_curl()}")
+        # O comando do curl leva os limites: só https (também nos redirecionamentos), teto de tamanho e de tempo. O curl
+        # do teste só registra os argumentos; que o curl real recusa `http` com `--proto =https` foi medido no contêiner
+        # (`curl: (1) Protocol "http" disabled`), e aqui o teste garante que o comando continua pedindo isso.
+        args_curl = log7.read_text().split() if log7.exists() else []
+        for opcao, valor in (("--proto", "=https"), ("--proto-redir", "=https"), ("--max-filesize", str(ensaio.WPCLI_TETO_BYTES)), ("--max-time", "240")):
+            checar(opcao in args_curl and args_curl[args_curl.index(opcao) + 1] == valor,
+                   f"o curl do download deveria levar {opcao} {valor}: {' '.join(args_curl)}")
+        checar(args_curl and args_curl[-1] == ensaio.WPCLI_URL and ensaio.WPCLI_URL.startswith("https://"),
+               f"o curl deveria baixar a URL https da release fixada: {args_curl[-1:] if args_curl else args_curl}")
+
+        # b) phar já é o fixado: o curl não roda
+        res, _ = rodar_download("ok", phar_antes=CONTEUDO_PHAR)
+        checar(res == "WP-CLI 3.0.1" and chamadas_curl() == 0 and phar7.read_text() == CONTEUDO_PHAR,
+               f"phar já conferido não pode ser baixado de novo: {res!r} curl={chamadas_curl()}")
+
+        # c) o curl falha sem entregar nada (404, rede): recusa, o phar antigo continua e não sobra .novo
+        res, _ = rodar_download("falha")
+        checar(isinstance(res, ensaio.Falha) and "download" in str(res) and phar7.read_text() == ANTIGO and not novo7.exists(),
+               f"curl que falha: Falha de download, phar antigo intacto, sem .novo: {res!r} phar={phar7.read_text()!r} novo={novo7.exists()}")
+
+        # d) o curl entrega um pedaço e sai com erro (conexão cortada): recusa e NÃO deixa o pedaço no disco
+        res, _ = rodar_download("parcial")
+        checar(isinstance(res, ensaio.Falha) and phar7.read_text() == ANTIGO and not novo7.exists(),
+               f"download cortado: Falha, phar antigo intacto, e o pedaço baixado é apagado: {res!r} novo={novo7.exists()}")
+
+        # e) download adulterado: o hash recusa, o adulterado não vai para o lugar de uso e não sobra .novo
+        res, _ = rodar_download("ok", fonte=fonte_ruim)
+        checar(isinstance(res, ensaio.Falha) and "sha512" in str(res) and phar7.read_text() == ANTIGO and not novo7.exists(),
+               f"download adulterado: recusado pelo sha512, phar antigo intacto, sem .novo: {res!r} novo={novo7.exists()}")
+
+        # f) sobra de uma rodada anterior (um .novo adulterado) e o download novo falha: a sobra também é apagada
+        res, _ = rodar_download("falha", novo_antes="sobra adulterada de ontem")
+        checar(isinstance(res, ensaio.Falha) and phar7.read_text() == ANTIGO and not novo7.exists(),
+               f"sobra de uma rodada anterior não pode ficar depois de uma falha: {res!r} novo={novo7.exists()}")
+
+        # g) o `podman exec` passa do tempo no meio do curl: a exceção segue para quem chamou, e o pedaço é apagado
+        res, _ = rodar_download("ok", estourar=True)
+        checar(isinstance(res, subprocess.TimeoutExpired) and phar7.read_text() == ANTIGO and not novo7.exists(),
+               f"timeout no meio do download: a exceção segue adiante e o pedaço é apagado: {res!r} novo={novo7.exists()}")
+    finally:
+        ensaio.PHAR, ensaio.WPCLI_SHA512 = phar_real, sha_real7
+
+# --------------------------------------------------------------------------- #
 # 8. fidelidade ensaio x produção no lock (P0-2)
 #    Em 2026-11-25 o WooCommerce 11.3.1 só passou na jornada com o mu-plugin 34 do master, que ainda não
 #    estava em produção. O ensaio agora mede o que o contêiner SERVE e compara com o que o inventário leu

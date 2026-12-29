@@ -19,7 +19,8 @@ A jornada vital de cotação/lead/notificação reprova qualquer falha, inclusiv
 na linha de base. Ausência de prova ou limpeza incompleta também bloqueia o lock.
 
 O WP-CLI roda dentro do container do site (mesmo PHP que serve as páginas), a
-partir de um phar conferido pelo sha512 publicado.
+partir de um phar de uma release fixada (WPCLI_VERSAO), conferido pelo sha512 que
+está no próprio código (WPCLI_SHA512).
 
 Saída: 0 verde (lock gravado) ou nada a ensaiar; 20 regressão ou contrato
 quebrado; 30 falha de preparação (clone, alinhamento, backup, WP-CLI).
@@ -51,6 +52,7 @@ import fidelidade  # noqa: E402
 WPCLI_VERSAO = "3.0.1"
 WPCLI_SHA512 = "1483f4d6e463633adf961044b8dee3d231e74a5b44351cc37705ae42d48314262bd8f026218347211fab8b515d270f678d9665b97359de90c050403c70b6b66d"
 WPCLI_URL = f"https://github.com/wp-cli/wp-cli/releases/download/v{WPCLI_VERSAO}/wp-cli-{WPCLI_VERSAO}.phar"
+WPCLI_TETO_BYTES = 52428800   # 50 MB; o phar real tem 5,8 MB
 PHAR = "/tmp/wp-cli.phar"
 # No local, o fluent-smtp fica inativo de propósito: o e-mail vai ao Mailpit
 # (política de SMTP do clone). Ele é atualizado, mas não ativado.
@@ -85,16 +87,29 @@ class Local:
         uso depois de conferir o hash: um download adulterado nunca chega a ser executado."""
         atual = self._exec(["sh", "-c", f"sha512sum {PHAR} 2>/dev/null | cut -d' ' -f1"]).stdout.strip()
         if atual != WPCLI_SHA512:
-            r = self._exec(["sh", "-c", f"curl -fsSL -o {PHAR}.novo {WPCLI_URL}"], 300)
-            if r.returncode != 0:
-                raise Falha(f"download do wp-cli.phar falhou: {r.stderr.strip()}")
-            baixado = self._exec(["sh", "-c", f"sha512sum {PHAR}.novo | cut -d' ' -f1"]).stdout.strip()
-            if baixado != WPCLI_SHA512:
-                self._exec(["sh", "-c", f"rm -f {PHAR}.novo"])
-                raise Falha(f"wp-cli.phar baixado não confere com o sha512 fixado para a versão {WPCLI_VERSAO}")
-            r = self._exec(["sh", "-c", f"mv {PHAR}.novo {PHAR}"])
-            if r.returncode != 0:
-                raise Falha(f"não foi possível pôr o wp-cli.phar no lugar: {r.stderr.strip()}")
+            novo = f"{PHAR}.novo"
+            try:
+                # Só https, inclusive nos redirecionamentos, e com teto de tamanho e de tempo: o phar real tem 5,8 MB, e um
+                # download sem limite poderia encher o disco do contêiner antes de o hash recusá-lo.
+                r = self._exec(["sh", "-c", f"curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize {WPCLI_TETO_BYTES} "
+                                f"--max-time 240 -o {novo} {WPCLI_URL}"], 300)
+                if r.returncode != 0:
+                    raise Falha(f"download do wp-cli.phar falhou: {r.stderr.strip()}")
+                baixado = self._exec(["sh", "-c", f"sha512sum {novo} | cut -d' ' -f1"]).stdout.strip()
+                if baixado != WPCLI_SHA512:
+                    raise Falha(f"wp-cli.phar baixado não confere com o sha512 fixado para a versão {WPCLI_VERSAO}")
+                r = self._exec(["sh", "-c", f"mv {novo} {PHAR}"])
+                if r.returncode != 0:
+                    raise Falha(f"não foi possível pôr o wp-cli.phar no lugar: {r.stderr.strip()}")
+            except BaseException:
+                # Nada sobra de um download que não terminou: nem o pedaço de uma conexão cortada, nem o adulterado
+                # que o hash recusou, nem a sobra de uma rodada anterior. A limpeza é melhor-esforço; a falha que
+                # importa é a original, e ela segue.
+                try:
+                    self._exec(["sh", "-c", f"rm -f {novo}"], 60)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
         return self.wp("cli", "version").strip()
 
     def manifesto_servido(self) -> str:
