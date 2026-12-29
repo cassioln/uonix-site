@@ -32,6 +32,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import deriva  # noqa: E402
+from fidelidade import sanear  # noqa: E402
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
 POLITICA_PADRAO = RAIZ / "ops" / "plugins" / "politica.json"
@@ -66,17 +67,23 @@ def relatorio(inventario: dict, politica: dict, saidas: pathlib.Path | None = No
                 continue
             instalados.add((chave, nome))
             regra = classificados.get(nome)
+            # Nome, versão e estado vêm do WP-CLI de produção (o cabeçalho do plugin é texto de terceiro) e entram no relatório e nas
+            # bandeiras: uma linha só, sem controle nem formatação e com tamanho limitado, como a deriva já faz. Só a EXIBIÇÃO é
+            # saneada; a lógica (a camada, o major) segue com o valor lido. Sem isso, um `\n` no nome forjava a seção "Bandeiras — 0"
+            # no meio da bandeira real, o ESC ia cru ao terminal e um par substituto solitário (que o JSON aceita) derrubava o `print`.
+            nome_ex, status_ex = sanear(nome, 80), sanear(status, 40)
             if str(item.get("auto_update", "off")).lower() in {"on", "enabled", "true", "1"}:
-                bandeiras.append(f"atualização automática LIGADA: {tipo} {nome}")
+                bandeiras.append(f"atualização automática LIGADA: {tipo} {nome_ex}")
             if regra is None:
-                bandeiras.append(f"sem classificação na política: {tipo} {nome} ({status} {item.get('version', '')})")
+                bandeiras.append(f"sem classificação na política: {tipo} {nome_ex} ({status_ex} {sanear(item.get('version', ''), 60)})")
                 continue
             de, para = item.get("version", ""), item.get("update_version", "")
+            de_ex, para_ex = sanear(de, 60), sanear(para, 60)
             camada = regra["camada"]
             if item.get("update") == "unavailable":
                 # Há versão nova, mas ela exige PHP ou WordPress acima do site.
-                por_camada[camada].append(f"- {tipo} `{nome}` {de} → {para or '?'} **INDISPONÍVEL** (requisito de PHP/WP)")
-                bandeiras.append(f"atualização indisponível por requisito: {tipo} {nome} {de} -> {para or '?'}")
+                por_camada[camada].append(f"- {tipo} `{nome_ex}` {de_ex} → {para_ex or '?'} **INDISPONÍVEL** (requisito de PHP/WP)")
+                bandeiras.append(f"atualização indisponível por requisito: {tipo} {nome_ex} {de_ex} -> {para_ex or '?'}")
                 continue
             if item.get("update") not in {"available", "true", True}:
                 continue
@@ -84,10 +91,10 @@ def relatorio(inventario: dict, politica: dict, saidas: pathlib.Path | None = No
             if maior(de, tipo) is not None and maior(para, tipo) is not None and maior(para, tipo) > maior(de, tipo):
                 nota = " **MAJOR**"
                 if camadas[camada]["major"] == "bloqueia":
-                    bandeiras.append(f"major em camada {camada}: {nome} {de} -> {para} (exige decisão)")
+                    bandeiras.append(f"major em camada {camada}: {nome_ex} {de_ex} -> {para_ex} (exige decisão)")
             if camadas[camada]["aplicacao"] == "nunca":
                 nota += " (não atualizar pela esteira)"
-            por_camada[camada].append(f"- {tipo} `{nome}` {de} → {para}{nota}")
+            por_camada[camada].append(f"- {tipo} `{nome_ex}` {de_ex} → {para_ex}{nota}")
 
     for camada in ORDEM:
         regra = camadas[camada]
