@@ -1041,6 +1041,22 @@ class LocalReal(ensaio.Local):
         return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=self.env)
 
 
+class LocalHostil(LocalReal):
+    """`LocalReal` com falhas de infraestrutura sob encomenda. `interromper`: um Ctrl-C no meio do curl (deixa o pedaço do download no disco, como o de
+    verdade, e levanta KeyboardInterrupt, que não é `Exception`). `rm_quebra`: o `rm -f` da limpeza levanta OSError (o `podman exec` que não responde)."""
+    interromper = False
+    rm_quebra = False
+
+    def _exec(self, args, timeout=600):
+        texto = " ".join(args)
+        if self.interromper and "curl" in texto:
+            pathlib.Path(ensaio.PHAR + ".novo").write_text("pedaco do download")
+            raise KeyboardInterrupt()
+        if self.rm_quebra and "rm -f" in texto:
+            raise OSError("podman exec não respondeu (simulado)")
+        return super()._exec(args, timeout)
+
+
 CONTEUDO_PHAR = "#!/usr/bin/env php\n<?php /* phar de teste executado de verdade */"
 with tempfile.TemporaryDirectory() as tmp7b:
     t7 = pathlib.Path(tmp7b)
@@ -1067,7 +1083,18 @@ case "$*" in
   *) exit 1 ;;
 esac
 """)
-    for nome in ("curl", "php"):
+    # `mv` que falha SÓ quando o destino é o phar de uso (disco cheio, permissão, pasta que sumiu): o `.novo` já foi conferido pelo hash, e a troca
+    # não aconteceu. O resto do `mv` do sistema segue igual (nada mais chama `mv`, mas o shim não pode ser mais largo que o caso).
+    (bin7 / "mv").write_text("""#!/bin/sh
+if [ "${MV_MODO:-ok}" = "falha" ]; then
+  for ultimo in "$@"; do :; done
+  case "$ultimo" in
+    *wp-cli.phar) echo "mv: nao foi possivel mover: disco cheio (simulado)" >&2; exit 1 ;;
+  esac
+fi
+exec /bin/mv "$@"
+""")
+    for nome in ("curl", "php", "mv"):
         (bin7 / nome).chmod(0o755)
     if subprocess.run(["sh", "-c", "command -v sha512sum"], capture_output=True).returncode != 0:
         (bin7 / "sha512sum").write_text('#!/bin/sh\nexec shasum -a 512 "$@"\n')
@@ -1081,7 +1108,7 @@ esac
     ANTIGO = "um phar de outra versao"
     phar_real, sha_real7 = ensaio.PHAR, ensaio.WPCLI_SHA512
 
-    def rodar_download(modo, fonte=fonte_ok, phar_antes=ANTIGO, novo_antes=None, estourar=False):
+    def rodar_download(modo, fonte=fonte_ok, phar_antes=ANTIGO, novo_antes=None, estourar=False, mv="ok", interromper=False, rm_quebra=False):
         """Um `preparar_wpcli` com o estado de disco `phar_antes`/`novo_antes`. Devolve (resultado ou exceção, local)."""
         phar7.unlink(missing_ok=True)
         novo7.unlink(missing_ok=True)
@@ -1090,12 +1117,17 @@ esac
             phar7.write_text(phar_antes)
         if novo_antes is not None:
             novo7.write_text(novo_antes)
-        env = {**os.environ, "PATH": f"{bin7}:{os.environ['PATH']}", "CURL_MODO": modo, "CURL_FONTE": str(fonte), "CURL_LOG": str(log7)}
-        loc7 = LocalReal(t7, env)
+        env = {**os.environ, "PATH": f"{bin7}:{os.environ['PATH']}", "CURL_MODO": modo, "CURL_FONTE": str(fonte), "CURL_LOG": str(log7), "MV_MODO": mv}
+        loc7 = LocalHostil(t7, env) if (interromper or rm_quebra) else LocalReal(t7, env)
         loc7.estourar = estourar
+        loc7.interromper, loc7.rm_quebra = interromper, rm_quebra
         try:
             return loc7.preparar_wpcli(), loc7
         except Exception as erro:  # noqa: BLE001 — o teste confere o tipo adiante
+            return erro, loc7
+        except KeyboardInterrupt as erro:
+            if not interromper:
+                raise  # o Ctrl-C de quem roda o teste continua valendo
             return erro, loc7
 
     def chamadas_curl():
@@ -1148,6 +1180,52 @@ esac
         res, _ = rodar_download("ok", estourar=True)
         checar(isinstance(res, subprocess.TimeoutExpired) and phar7.read_text() == ANTIGO and not novo7.exists(),
                f"timeout no meio do download: a exceção segue adiante e o pedaço é apagado: {res!r} novo={novo7.exists()}")
+
+        # h) o download confere pelo hash, mas o `mv` para o lugar de uso FALHA (disco cheio, permissão): recusa com a causa, o phar antigo
+        #    segue intacto (e `preparar_wpcli` nunca devolve a versão desse phar antigo, de hash não fixado, como se fosse o fixado) e o `.novo`
+        #    conferido é apagado, para não ficar um phar à espera. Sem este caso, tirar o `raise Falha` do `mv` mantinha a suíte verde.
+        res, _ = rodar_download("ok", mv="falha")
+        checar(isinstance(res, ensaio.Falha) and "lugar" in str(res) and "disco cheio" in str(res) and phar7.read_text() == ANTIGO and not novo7.exists(),
+               f"`mv` que falha: Falha com a causa do mv, phar antigo intacto, sem .novo: {res!r} phar={phar7.read_text()!r} novo={novo7.exists()}")
+        checar(not isinstance(res, str), f"`mv` que falha não pode devolver a versão do WP-CLI (o phar antigo não é o fixado): {res!r}")
+        # controle do shim: com o `mv` normal o mesmo cenário termina bem, e o shim só falha quando pedido
+        res, _ = rodar_download("ok", mv="ok")
+        checar(res == "WP-CLI 3.0.1" and phar7.read_text() == CONTEUDO_PHAR and not novo7.exists(),
+               f"controle do `mv` falso: com o `mv` normal o download termina e põe o phar fixado no lugar: {res!r}")
+
+        # i) sobra de uma rodada anterior com o phar JÁ fixado: ninguém baixa nada, e o `.novo` esquecido (queda, falta de luz) é apagado.
+        #    O comentário do código diz "qualquer saída... inclusive a sobra de uma rodada anterior"; sem o `rm` antes da verificação, isso só
+        #    valia quando havia download.
+        res, _ = rodar_download("ok", phar_antes=CONTEUDO_PHAR, novo_antes="sobra de uma queda anterior")
+        checar(res == "WP-CLI 3.0.1" and chamadas_curl() == 0 and not novo7.exists(),
+               f"phar já fixado e `.novo` esquecido: nada é baixado e a sobra é apagada: {res!r} curl={chamadas_curl()} novo={novo7.exists()}")
+
+        # j) Ctrl-C no meio do curl: KeyboardInterrupt não é `Exception`, e o pedaço do download não pode ficar no contêiner. A limpeza vale para QUALQUER saída
+        #    (`BaseException`), e a interrupção segue para quem chamou (o laço do ensaio a trata e libera o que abriu).
+        res, _ = rodar_download("ok", interromper=True)
+        checar(isinstance(res, KeyboardInterrupt) and phar7.read_text() == ANTIGO and not novo7.exists(),
+               f"Ctrl-C no meio do download: a interrupção segue adiante, o phar antigo fica e o pedaço baixado é apagado: {res!r} novo={novo7.exists()}")
+
+        # k) a limpeza é MELHOR-ESFORÇO: se o `rm -f` também falhar (o contêiner não responde), a falha que importa é a do download, e é ela que sobe. Sem o
+        #    `try`, um OSError da limpeza substituía a causa real (curl 22, hash que não bate) e quem lia o relatório via só "podman exec não respondeu".
+        res, _ = rodar_download("falha", rm_quebra=True)
+        checar(isinstance(res, ensaio.Falha) and "download" in str(res) and phar7.read_text() == ANTIGO,
+               f"`rm -f` que falha depois de um download que falhou: a Falha do download prevalece, e não o OSError da limpeza: {res!r}")
+        res, _ = rodar_download("ok", fonte=fonte_ruim, rm_quebra=True)
+        checar(isinstance(res, ensaio.Falha) and "sha512" in str(res) and phar7.read_text() == ANTIGO,
+               f"`rm -f` que falha depois de um hash que não bate: a recusa do sha512 prevalece: {res!r}")
+
+        # l) o mesmo vale quando o phar JÁ é o fixado: a sobra do `.novo` é só higiene, e o `rm -f` que não responde não pode impedir de devolver a versão
+        #    de um phar que já está conferido (o ensaio inteiro dependeria de uma limpeza que não muda nada do que vai ser executado).
+        res, _ = rodar_download("ok", phar_antes=CONTEUDO_PHAR, novo_antes="sobra de uma queda anterior", rm_quebra=True)
+        checar(res == "WP-CLI 3.0.1" and chamadas_curl() == 0 and phar7.read_text() == CONTEUDO_PHAR,
+               f"phar já fixado e `rm -f` que falha: a versão é devolvida do mesmo jeito e nada é baixado: {res!r} curl={chamadas_curl()}")
+
+        # m) o teto do download, com números LITERAIS (e não lido da constante, que mudaria junto com o código): o phar real tem 5.828.830 bytes (medido em
+        #    2026-12-28) e o teto tem de deixá-lo passar; acima de 200 MB o teto deixa de proteger o disco do contêiner. O curl do teste não aplica o teto, então o
+        #    que se prova aqui é o valor que o comando leva (o caso (a) confere que `--max-filesize` leva exatamente a constante).
+        checar(5_828_830 < ensaio.WPCLI_TETO_BYTES <= 200_000_000,
+               f"o teto do download tem de caber o phar real (5.828.830 bytes) e não passar de 200 MB: {ensaio.WPCLI_TETO_BYTES}")
     finally:
         ensaio.PHAR, ensaio.WPCLI_SHA512 = phar_real, sha_real7
 

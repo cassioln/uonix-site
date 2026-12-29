@@ -86,8 +86,15 @@ class Local:
         devolve a versão que ele mesmo informa. Baixa para um arquivo à parte e só põe no lugar de
         uso depois de conferir o hash: um download adulterado nunca chega a ser executado."""
         atual = self._exec(["sh", "-c", f"sha512sum {PHAR} 2>/dev/null | cut -d' ' -f1"]).stdout.strip()
-        if atual != WPCLI_SHA512:
-            novo = f"{PHAR}.novo"
+        novo = f"{PHAR}.novo"
+        if atual == WPCLI_SHA512:
+            # O phar de uso já é o fixado e nada será baixado. A sobra de uma queda anterior (SIGKILL, falta de luz no meio do download) ficaria
+            # no contêiner para sempre: nada a executa, mas também ninguém a apagaria. Melhor-esforço, como a limpeza abaixo.
+            try:
+                self._exec(["sh", "-c", f"rm -f {novo}"], 60)
+            except Exception:  # noqa: BLE001
+                pass
+        else:
             try:
                 # Só https, inclusive nos redirecionamentos, e com teto de tamanho e de tempo: o phar real tem 5,8 MB, e um
                 # download sem limite poderia encher o disco do contêiner antes de o hash recusá-lo.
