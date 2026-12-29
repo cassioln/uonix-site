@@ -5,16 +5,21 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import hashlib
 import io
 import json
 import os
 import pathlib
+import re
+import subprocess
 import sys
 import tempfile
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(RAIZ / "scripts" / "plugins"))
 import ensaio  # noqa: E402
+import fidelidade  # noqa: E402
+import lock as lockmod  # noqa: E402
 import plano  # noqa: E402
 
 POLITICA = json.loads((RAIZ / "ops/plugins/politica.json").read_text())
@@ -402,8 +407,29 @@ for nome, texto, esperado in (
 # --------------------------------------------------------------------------- #
 # 3. executar() com ambiente falso
 # --------------------------------------------------------------------------- #
+def _sha(texto: str) -> str:
+    return hashlib.sha256(texto.encode()).hexdigest()
+
+
+# O que o contêiner do ensaio serve (bind mount do checkout). Inclui o que o escopo gerenciado descarta:
+# o módulo local e o lixo do macOS não podem entrar na fidelidade.
+N34 = "mu-plugins/uonix-woocommerce/34-checkout-pais-oculto.php"
+MODULE = "mu-plugins/uonix-woocommerce/module.php"
+ARVORE_SERVIDA = {p: _sha(p) for p in (
+    "themes/kadence-child/functions.php", "themes/kadence-child/snippets/01.php", "mu-plugins/uonix-core.php",
+    MODULE, N34, "mu-plugins/uonix-local/mailpit.php", "themes/kadence-child/.DS_Store")}
+GERENCIADO_SERVIDO = {p: s for p, s in ARVORE_SERVIDA.items() if fidelidade.gerenciado(p)}
+AMBIENTE_LOCAL = {"php": "8.5.12", "wp_cli": "3.0.1", "db": "10.11.19-MariaDB-ubu2204"}
+
+
 class FakeLocal:
     def __init__(self, quebra_em=None, falha_backup=False):
+        self.servido = dict(ARVORE_SERVIDA)
+        self.ambiente = dict(AMBIENTE_LOCAL)
+        self.leituras_manifesto = 0
+        self.muda_codigo_apos: int | None = None   # a partir da leitura N+1 o módulo muda (alguém editou o checkout)
+        self.falha_manifesto: str | None = None    # "erro" (a leitura quebra), "erro_no_fim" (só a 2ª leitura) ou "vazio" (nada listado)
+        self.falha_ambiente = False
         self.instalados = {"kadence-blocks": "3.7.12", "google-site-kit": "1.188.0", "fluent-smtp": "2.4.1"}
         self.ativos = {"kadence-blocks", "google-site-kit"}
         self.temas = {"kadence": "1.5.2", "kadence-child": "0.0-local"}
@@ -418,7 +444,17 @@ class FakeLocal:
         return "pt_BR"
 
     def preparar_wpcli(self):
-        return "WP-CLI fake"
+        return "WP-CLI FAKE-WP-CLI-3.0.1"
+
+    def manifesto_servido(self):
+        self.leituras_manifesto += 1
+        if self.falha_manifesto == "erro" or (self.falha_manifesto == "erro_no_fim" and self.leituras_manifesto > 1):
+            raise RuntimeError("podman exec falhou ao listar o código servido")
+        servido = {} if self.falha_manifesto == "vazio" else dict(self.servido)
+        if self.muda_codigo_apos is not None and self.leituras_manifesto > self.muda_codigo_apos:
+            servido[MODULE] = _sha("editado durante o ensaio")
+        # O mesmo formato que o comando real imprime (fidelidade.COMANDO_SERVIDO): marcador, linhas e total no fim.
+        return "@@MANIFESTO\n" + "".join(f"{s}  {p}\n" for p, s in servido.items()) + f"@@MANIFESTO_TOTAL\n{len(servido)}\n"
 
     def wp(self, *args, verificar=True, timeout=0):
         self.chamadas.append(args)
@@ -447,6 +483,10 @@ class FakeLocal:
         elif args[:2] == ("plugin", "deactivate"):
             self.ativos.discard(args[2])
         elif args[0] == "eval":
+            if "WP_CLI_VERSION" in args[1]:
+                if self.falha_ambiente:
+                    raise RuntimeError("wp eval falhou ao ler o ambiente")
+                return json.dumps(self.ambiente)
             return "8.5.11"
         return ""
 
@@ -885,6 +925,460 @@ try:
         checar(env_jornada.get("PATH") == "/fixture/bin", "jornada precisa preservar PATH para Node/Podman/Chrome")
 except AttributeError:
     checar(False, "ambiente restrito da jornada ainda não implementado")
+
+# --------------------------------------------------------------------------- #
+# 7. WP-CLI do ensaio fixo numa release, com o sha512 no código (P0-3)
+#    Em 2026-12-09 o ensaio passou a baixar o WP-CLI 3.0.1 (major) onde 25/11 e 30/11 tinham
+#    usado o 2.12.0, porque a URL seguia a última build: o instrumento mudou sem aviso.
+# --------------------------------------------------------------------------- #
+class LocalPhar(ensaio.Local):
+    """Local de verdade, só com o contêiner trocado por um diretório: _exec roda sh -c de verdade."""
+
+    def __init__(self, pasta: pathlib.Path):
+        super().__init__(pasta)
+        self.chamadas_exec: list[list[str]] = []
+        self.phar_atual = ""      # conteúdo do phar "já no contêiner" (vazio = ausente)
+        self.baixado = b""        # o que o "curl" entrega
+        self.baixou = False
+
+    def _exec(self, args, timeout=600):
+        self.chamadas_exec.append(list(args))
+        cmd = " ".join(args)
+        if "sha512sum" in cmd:
+            if not self.phar_atual:
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 0, hashlib.sha512(self.phar_atual.encode()).hexdigest() + "\n", "")
+        if "curl" in cmd:
+            self.baixou = True
+            self.phar_atual = self.baixado.decode()
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if "cli" in args and "version" in args:
+            return subprocess.CompletedProcess(args, 0, f"WP-CLI {ensaio.WPCLI_VERSAO}\n", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+
+checar(hasattr(ensaio, "WPCLI_VERSAO") and hasattr(ensaio, "WPCLI_SHA512"),
+       "o ensaio deveria declarar WPCLI_VERSAO e WPCLI_SHA512 no código (P0-3)")
+if hasattr(ensaio, "WPCLI_VERSAO") and hasattr(ensaio, "WPCLI_SHA512"):
+    checar(re.fullmatch(r"\d+\.\d+\.\d+", ensaio.WPCLI_VERSAO), f"WPCLI_VERSAO deveria ser x.y.z: {ensaio.WPCLI_VERSAO!r}")
+    checar(re.fullmatch(r"[0-9a-f]{128}", ensaio.WPCLI_SHA512), "WPCLI_SHA512 deveria ter 128 hexadecimais minúsculos")
+    checar(ensaio.WPCLI_VERSAO in ensaio.WPCLI_URL and "builds/gh-pages" not in ensaio.WPCLI_URL
+           and "releases/download/v" + ensaio.WPCLI_VERSAO in ensaio.WPCLI_URL,
+           f"a URL deveria ser a da release fixada, e não a última build: {ensaio.WPCLI_URL}")
+
+    conteudo = "#!/usr/bin/env php\n<?php /* phar de teste */"
+    with tempfile.TemporaryDirectory() as tmp:
+        # Fixa o hash do conteúdo de teste só dentro deste bloco; o valor real volta no finally.
+        sha_real, url_real = ensaio.WPCLI_SHA512, ensaio.WPCLI_URL
+        try:
+            ensaio.WPCLI_SHA512 = hashlib.sha512(conteudo.encode()).hexdigest()
+
+            # a) phar ausente: baixa o fixado, confere e devolve a versão lida do próprio WP-CLI.
+            loc = LocalPhar(pathlib.Path(tmp))
+            loc.baixado = conteudo.encode()
+            descricao = loc.preparar_wpcli()
+            checar(loc.baixou, "phar ausente deveria ser baixado")
+            checar(descricao == f"WP-CLI {ensaio.WPCLI_VERSAO}", f"preparar_wpcli deveria devolver a versão do WP-CLI: {descricao!r}")
+            checar(not any("builds/gh-pages" in " ".join(c) or ".sha512" in " ".join(c) and "http" in " ".join(c) for c in loc.chamadas_exec),
+                   "o ensaio não pode mais buscar hash nem phar da última build")
+
+            # b) phar já presente e igual ao fixado: nenhum download.
+            loc = LocalPhar(pathlib.Path(tmp))
+            loc.phar_atual = conteudo
+            loc.baixado = b"NAO-DEVERIA-BAIXAR"
+            loc.preparar_wpcli()
+            checar(not loc.baixou, "phar já conferido não deveria ser baixado de novo")
+
+            # c) phar presente, mas diferente do fixado (ex.: o de uma rodada com outra build): troca.
+            loc = LocalPhar(pathlib.Path(tmp))
+            loc.phar_atual = "um phar de outra versao"
+            loc.baixado = conteudo.encode()
+            loc.preparar_wpcli()
+            checar(loc.baixou and loc.phar_atual == conteudo, "phar diferente do fixado deveria ser substituído pelo fixado")
+
+            # d) download adulterado: recusa e NÃO deixa o arquivo adulterado no lugar de uso.
+            loc = LocalPhar(pathlib.Path(tmp))
+            loc.baixado = b"phar adulterado"
+            try:
+                loc.preparar_wpcli()
+                falhas.append("download com hash diferente do fixado deveria ser recusado")
+            except ensaio.Falha as erro:
+                checar("sha512" in str(erro), f"a recusa deveria citar o sha512: {erro}")
+            comandos = [" ".join(c) for c in loc.chamadas_exec]
+            checar(not any("mv " in c for c in comandos), "o phar adulterado não pode ser movido para o lugar de uso")
+            checar(any("rm -f" in c and ".novo" in c for c in comandos),
+                   "o arquivo baixado e recusado deveria ser apagado")
+        finally:
+            ensaio.WPCLI_SHA512, ensaio.WPCLI_URL = sha_real, url_real
+
+        # e) o lock grava a versão do WP-CLI, como já grava a do PHP, e `ambiente` fica no lock selado.
+        saida = pathlib.Path(tmp) / "lock"
+        saida.mkdir()
+        loc = FakeLocal()
+        r = executar(loc, plano_exec, inv_prod, {}, contratos_ok, saida, None, {"kadence-child"})
+        lock = json.loads((saida / "lock.json").read_text()) if (saida / "lock.json").exists() else {}
+        checar(r == 0 and lock.get("wpcli_local") == "WP-CLI FAKE-WP-CLI-3.0.1",
+               f"o lock deveria gravar a versão do WP-CLI usada no ensaio: {lock.get('wpcli_local')!r} (saída {r})")
+        checar(lock.get("php_local") == "8.5.11", f"o lock deveria manter php_local: {lock.get('php_local')!r}")
+
+# --------------------------------------------------------------------------- #
+# 7b. o download do phar executado DE VERDADE: sh, sha512sum, mv e rm reais; só `curl` e `php` são falsos (shims
+#     num PATH de teste), para o teste decidir o que o download entrega. O teste do bloco 7 só compara trechos
+#     de texto dos comandos; aqui o que conta é o que sobra no disco depois de cada falha.
+# --------------------------------------------------------------------------- #
+class LocalReal(ensaio.Local):
+    """`_exec` roda o comando no host, sem Podman. `estourar` simula o `podman exec` que passa do tempo no meio do curl."""
+
+    def __init__(self, pasta: pathlib.Path, env: dict):
+        super().__init__(pasta)
+        self.env = env
+        self.estourar = False
+
+    def _exec(self, args, timeout=600):
+        if self.estourar and "curl" in " ".join(args):
+            pathlib.Path(ensaio.PHAR + ".novo").write_text("pedaco do download")
+            raise subprocess.TimeoutExpired(args, timeout)
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=self.env)
+
+
+class LocalHostil(LocalReal):
+    """`LocalReal` com falhas de infraestrutura sob encomenda. `interromper`: um Ctrl-C no meio do curl (deixa o pedaço do download no disco, como o de
+    verdade, e levanta KeyboardInterrupt, que não é `Exception`). `rm_quebra`: o `rm -f` da limpeza levanta OSError (o `podman exec` que não responde)."""
+    interromper = False
+    rm_quebra = False
+
+    def _exec(self, args, timeout=600):
+        texto = " ".join(args)
+        if self.interromper and "curl" in texto:
+            pathlib.Path(ensaio.PHAR + ".novo").write_text("pedaco do download")
+            raise KeyboardInterrupt()
+        if self.rm_quebra and "rm -f" in texto:
+            raise OSError("podman exec não respondeu (simulado)")
+        return super()._exec(args, timeout)
+
+
+CONTEUDO_PHAR = "#!/usr/bin/env php\n<?php /* phar de teste executado de verdade */"
+with tempfile.TemporaryDirectory() as tmp7b:
+    t7 = pathlib.Path(tmp7b)
+    bin7 = t7 / "bin"
+    bin7.mkdir()
+    (bin7 / "curl").write_text("""#!/bin/sh
+printf '%s\\n' "$*" >> "$CURL_LOG"
+arq=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) arq="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "${CURL_MODO:-ok}" in
+  ok) cp "$CURL_FONTE" "$arq" ;;
+  parcial) head -c 10 "$CURL_FONTE" > "$arq"; exit 18 ;;
+  falha) exit 22 ;;
+esac
+""")
+    (bin7 / "php").write_text("""#!/bin/sh
+case "$*" in
+  *"cli version"*) printf 'WP-CLI 3.0.1\\n' ;;
+  *) exit 1 ;;
+esac
+""")
+    # `mv` que falha SÓ quando o destino é o phar de uso (disco cheio, permissão, pasta que sumiu): o `.novo` já foi conferido pelo hash, e a troca
+    # não aconteceu. O resto do `mv` do sistema segue igual (nada mais chama `mv`, mas o shim não pode ser mais largo que o caso).
+    (bin7 / "mv").write_text("""#!/bin/sh
+if [ "${MV_MODO:-ok}" = "falha" ]; then
+  for ultimo in "$@"; do :; done
+  case "$ultimo" in
+    *wp-cli.phar) echo "mv: nao foi possivel mover: disco cheio (simulado)" >&2; exit 1 ;;
+  esac
+fi
+exec /bin/mv "$@"
+""")
+    for nome in ("curl", "php", "mv"):
+        (bin7 / nome).chmod(0o755)
+    if subprocess.run(["sh", "-c", "command -v sha512sum"], capture_output=True).returncode != 0:
+        (bin7 / "sha512sum").write_text('#!/bin/sh\nexec shasum -a 512 "$@"\n')
+        (bin7 / "sha512sum").chmod(0o755)
+    fonte_ok, fonte_ruim = t7 / "fonte-ok.phar", t7 / "fonte-adulterada.phar"
+    fonte_ok.write_text(CONTEUDO_PHAR)
+    fonte_ruim.write_text("phar adulterado, com outro conteudo")
+    phar7 = t7 / "wp-cli.phar"
+    novo7 = pathlib.Path(str(phar7) + ".novo")
+    log7 = t7 / "curl.log"
+    ANTIGO = "um phar de outra versao"
+    phar_real, sha_real7 = ensaio.PHAR, ensaio.WPCLI_SHA512
+
+    def rodar_download(modo, fonte=fonte_ok, phar_antes=ANTIGO, novo_antes=None, estourar=False, mv="ok", interromper=False, rm_quebra=False):
+        """Um `preparar_wpcli` com o estado de disco `phar_antes`/`novo_antes`. Devolve (resultado ou exceção, local)."""
+        phar7.unlink(missing_ok=True)
+        novo7.unlink(missing_ok=True)
+        log7.unlink(missing_ok=True)
+        if phar_antes is not None:
+            phar7.write_text(phar_antes)
+        if novo_antes is not None:
+            novo7.write_text(novo_antes)
+        env = {**os.environ, "PATH": f"{bin7}:{os.environ['PATH']}", "CURL_MODO": modo, "CURL_FONTE": str(fonte), "CURL_LOG": str(log7), "MV_MODO": mv}
+        loc7 = LocalHostil(t7, env) if (interromper or rm_quebra) else LocalReal(t7, env)
+        loc7.estourar = estourar
+        loc7.interromper, loc7.rm_quebra = interromper, rm_quebra
+        try:
+            return loc7.preparar_wpcli(), loc7
+        except Exception as erro:  # noqa: BLE001 — o teste confere o tipo adiante
+            return erro, loc7
+        except KeyboardInterrupt as erro:
+            if not interromper:
+                raise  # o Ctrl-C de quem roda o teste continua valendo
+            return erro, loc7
+
+    def chamadas_curl():
+        return len(log7.read_text().splitlines()) if log7.exists() else 0
+
+    try:
+        ensaio.PHAR = str(phar7)
+        ensaio.WPCLI_SHA512 = hashlib.sha512(CONTEUDO_PHAR.encode()).hexdigest()
+
+        # a) download certo: o phar fixado entra no lugar de uso e nada sobra
+        res, _ = rodar_download("ok")
+        checar(res == "WP-CLI 3.0.1" and phar7.read_text() == CONTEUDO_PHAR and not novo7.exists() and chamadas_curl() == 1,
+               f"download certo: phar no lugar, sem .novo, uma chamada ao curl: {res!r} novo={novo7.exists()} curl={chamadas_curl()}")
+        # O comando do curl leva os limites: só https (também nos redirecionamentos), teto de tamanho e de tempo. O curl
+        # do teste só registra os argumentos; que o curl real recusa `http` com `--proto =https` foi medido no contêiner
+        # (`curl: (1) Protocol "http" disabled`), e aqui o teste garante que o comando continua pedindo isso.
+        args_curl = log7.read_text().split() if log7.exists() else []
+        for opcao, valor in (("--proto", "=https"), ("--proto-redir", "=https"), ("--max-filesize", str(ensaio.WPCLI_TETO_BYTES)), ("--max-time", "240")):
+            checar(opcao in args_curl and args_curl[args_curl.index(opcao) + 1] == valor,
+                   f"o curl do download deveria levar {opcao} {valor}: {' '.join(args_curl)}")
+        checar(args_curl and args_curl[-1] == ensaio.WPCLI_URL and ensaio.WPCLI_URL.startswith("https://"),
+               f"o curl deveria baixar a URL https da release fixada: {args_curl[-1:] if args_curl else args_curl}")
+
+        # b) phar já é o fixado: o curl não roda
+        res, _ = rodar_download("ok", phar_antes=CONTEUDO_PHAR)
+        checar(res == "WP-CLI 3.0.1" and chamadas_curl() == 0 and phar7.read_text() == CONTEUDO_PHAR,
+               f"phar já conferido não pode ser baixado de novo: {res!r} curl={chamadas_curl()}")
+
+        # c) o curl falha sem entregar nada (404, rede): recusa, o phar antigo continua e não sobra .novo
+        res, _ = rodar_download("falha")
+        checar(isinstance(res, ensaio.Falha) and "download" in str(res) and phar7.read_text() == ANTIGO and not novo7.exists(),
+               f"curl que falha: Falha de download, phar antigo intacto, sem .novo: {res!r} phar={phar7.read_text()!r} novo={novo7.exists()}")
+
+        # d) o curl entrega um pedaço e sai com erro (conexão cortada): recusa e NÃO deixa o pedaço no disco
+        res, _ = rodar_download("parcial")
+        checar(isinstance(res, ensaio.Falha) and phar7.read_text() == ANTIGO and not novo7.exists(),
+               f"download cortado: Falha, phar antigo intacto, e o pedaço baixado é apagado: {res!r} novo={novo7.exists()}")
+
+        # e) download adulterado: o hash recusa, o adulterado não vai para o lugar de uso e não sobra .novo
+        res, _ = rodar_download("ok", fonte=fonte_ruim)
+        checar(isinstance(res, ensaio.Falha) and "sha512" in str(res) and phar7.read_text() == ANTIGO and not novo7.exists(),
+               f"download adulterado: recusado pelo sha512, phar antigo intacto, sem .novo: {res!r} novo={novo7.exists()}")
+
+        # f) sobra de uma rodada anterior (um .novo adulterado) e o download novo falha: a sobra também é apagada
+        res, _ = rodar_download("falha", novo_antes="sobra adulterada de ontem")
+        checar(isinstance(res, ensaio.Falha) and phar7.read_text() == ANTIGO and not novo7.exists(),
+               f"sobra de uma rodada anterior não pode ficar depois de uma falha: {res!r} novo={novo7.exists()}")
+
+        # g) o `podman exec` passa do tempo no meio do curl: a exceção segue para quem chamou, e o pedaço é apagado
+        res, _ = rodar_download("ok", estourar=True)
+        checar(isinstance(res, subprocess.TimeoutExpired) and phar7.read_text() == ANTIGO and not novo7.exists(),
+               f"timeout no meio do download: a exceção segue adiante e o pedaço é apagado: {res!r} novo={novo7.exists()}")
+
+        # h) o download confere pelo hash, mas o `mv` para o lugar de uso FALHA (disco cheio, permissão): recusa com a causa, o phar antigo
+        #    segue intacto (e `preparar_wpcli` nunca devolve a versão desse phar antigo, de hash não fixado, como se fosse o fixado) e o `.novo`
+        #    conferido é apagado, para não ficar um phar à espera. Sem este caso, tirar o `raise Falha` do `mv` mantinha a suíte verde.
+        res, _ = rodar_download("ok", mv="falha")
+        checar(isinstance(res, ensaio.Falha) and "lugar" in str(res) and "disco cheio" in str(res) and phar7.read_text() == ANTIGO and not novo7.exists(),
+               f"`mv` que falha: Falha com a causa do mv, phar antigo intacto, sem .novo: {res!r} phar={phar7.read_text()!r} novo={novo7.exists()}")
+        checar(not isinstance(res, str), f"`mv` que falha não pode devolver a versão do WP-CLI (o phar antigo não é o fixado): {res!r}")
+        # controle do shim: com o `mv` normal o mesmo cenário termina bem, e o shim só falha quando pedido
+        res, _ = rodar_download("ok", mv="ok")
+        checar(res == "WP-CLI 3.0.1" and phar7.read_text() == CONTEUDO_PHAR and not novo7.exists(),
+               f"controle do `mv` falso: com o `mv` normal o download termina e põe o phar fixado no lugar: {res!r}")
+
+        # i) sobra de uma rodada anterior com o phar JÁ fixado: ninguém baixa nada, e o `.novo` esquecido (queda, falta de luz) é apagado.
+        #    O comentário do código diz "qualquer saída... inclusive a sobra de uma rodada anterior"; sem o `rm` antes da verificação, isso só
+        #    valia quando havia download.
+        res, _ = rodar_download("ok", phar_antes=CONTEUDO_PHAR, novo_antes="sobra de uma queda anterior")
+        checar(res == "WP-CLI 3.0.1" and chamadas_curl() == 0 and not novo7.exists(),
+               f"phar já fixado e `.novo` esquecido: nada é baixado e a sobra é apagada: {res!r} curl={chamadas_curl()} novo={novo7.exists()}")
+
+        # j) Ctrl-C no meio do curl: KeyboardInterrupt não é `Exception`, e o pedaço do download não pode ficar no contêiner. A limpeza vale para QUALQUER saída
+        #    (`BaseException`), e a interrupção segue para quem chamou (o laço do ensaio a trata e libera o que abriu).
+        res, _ = rodar_download("ok", interromper=True)
+        checar(isinstance(res, KeyboardInterrupt) and phar7.read_text() == ANTIGO and not novo7.exists(),
+               f"Ctrl-C no meio do download: a interrupção segue adiante, o phar antigo fica e o pedaço baixado é apagado: {res!r} novo={novo7.exists()}")
+
+        # k) a limpeza é MELHOR-ESFORÇO: se o `rm -f` também falhar (o contêiner não responde), a falha que importa é a do download, e é ela que sobe. Sem o
+        #    `try`, um OSError da limpeza substituía a causa real (curl 22, hash que não bate) e quem lia o relatório via só "podman exec não respondeu".
+        res, _ = rodar_download("falha", rm_quebra=True)
+        checar(isinstance(res, ensaio.Falha) and "download" in str(res) and phar7.read_text() == ANTIGO,
+               f"`rm -f` que falha depois de um download que falhou: a Falha do download prevalece, e não o OSError da limpeza: {res!r}")
+        res, _ = rodar_download("ok", fonte=fonte_ruim, rm_quebra=True)
+        checar(isinstance(res, ensaio.Falha) and "sha512" in str(res) and phar7.read_text() == ANTIGO,
+               f"`rm -f` que falha depois de um hash que não bate: a recusa do sha512 prevalece: {res!r}")
+
+        # l) o mesmo vale quando o phar JÁ é o fixado: a sobra do `.novo` é só higiene, e o `rm -f` que não responde não pode impedir de devolver a versão
+        #    de um phar que já está conferido (o ensaio inteiro dependeria de uma limpeza que não muda nada do que vai ser executado).
+        res, _ = rodar_download("ok", phar_antes=CONTEUDO_PHAR, novo_antes="sobra de uma queda anterior", rm_quebra=True)
+        checar(res == "WP-CLI 3.0.1" and chamadas_curl() == 0 and phar7.read_text() == CONTEUDO_PHAR,
+               f"phar já fixado e `rm -f` que falha: a versão é devolvida do mesmo jeito e nada é baixado: {res!r} curl={chamadas_curl()}")
+
+        # m) o teto do download, com números LITERAIS (e não lido da constante, que mudaria junto com o código): o phar real tem 5.828.830 bytes (medido em
+        #    2026-12-28) e o teto tem de deixá-lo passar; acima de 200 MB o teto deixa de proteger o disco do contêiner. O curl do teste não aplica o teto, então o
+        #    que se prova aqui é o valor que o comando leva (o caso (a) confere que `--max-filesize` leva exatamente a constante).
+        checar(5_828_830 < ensaio.WPCLI_TETO_BYTES <= 200_000_000,
+               f"o teto do download tem de caber o phar real (5.828.830 bytes) e não passar de 200 MB: {ensaio.WPCLI_TETO_BYTES}")
+    finally:
+        ensaio.PHAR, ensaio.WPCLI_SHA512 = phar_real, sha_real7
+
+# --------------------------------------------------------------------------- #
+# 8. fidelidade ensaio x produção no lock (P0-2)
+#    Em 2026-11-25 o WooCommerce 11.3.1 só passou na jornada com o mu-plugin 34 do master, que ainda não
+#    estava em produção. O ensaio agora mede o que o contêiner SERVE e compara com o que o inventário leu
+#    de produção; o resultado entra no lock selado.
+# --------------------------------------------------------------------------- #
+PROD_IGUAL = {"manifesto": dict(GERENCIADO_SERVIDO), "ambiente": {"php": "8.5.13", "wp_cli": "3.0.1", "db": "10.11.19-MariaDB-ubu2204"}}
+
+
+def ensaiar_com(producao, ajustar=None):
+    """Roda o caminho verde com `producao` no inventário; devolve (saída, lock, relatório, local)."""
+    with tempfile.TemporaryDirectory() as tmp8:
+        saida8 = pathlib.Path(tmp8)
+        loc8 = FakeLocal()
+        if ajustar:
+            ajustar(loc8)
+        inv8 = {**inv_prod, **({"producao": producao} if producao is not None else {})}
+        r8 = executar(loc8, plano_exec, inv8, {}, contratos_ok, saida8, None, {"kadence-child"})
+        lock8 = json.loads((saida8 / "lock.json").read_text()) if (saida8 / "lock.json").exists() else {}
+        rel8 = (saida8 / "relatorio.md").read_text()
+        return r8, lock8, rel8, loc8
+
+
+# a) código servido igual ao de produção: o lock registra o manifesto, e o escopo exclui uonix-local e .DS_Store
+r, lock, rel, loc = ensaiar_com(PROD_IGUAL)
+fid = lock.get("fidelidade") or {}
+checar(r == 0 and fid.get("codigo_confere") is True, f"código igual deveria gravar codigo_confere=true (saída {r}): {fid}")
+checar(fid.get("arquivos") == len(GERENCIADO_SERVIDO) == 5 and fid.get("manifesto_sha256") == fidelidade.agregado(GERENCIADO_SERVIDO),
+       f"o manifesto do lock deveria cobrir só o código gerenciado (sem uonix-local nem .DS_Store): {fid}")
+checar(fid.get("ambiente_ensaio") == AMBIENTE_LOCAL, f"o lock deveria registrar o ambiente do ensaio: {fid.get('ambiente_ensaio')}")
+checar(fid.get("divergencias_ambiente") == [], f"só o patch do PHP difere: não é divergência: {fid.get('divergencias_ambiente')}")
+checar(lockmod.validar(lock, dt.datetime.now(), 72)[0] == lock["sha256"][:12], "o lock com fidelidade precisa passar pelo validador")
+checar("fidelidade" in rel and "igual" in rel.lower(), f"o relatório deveria dizer o resultado da fidelidade: {rel[-500:]}")
+
+# b) o caso de 2026-11-25: o ensaio serve o 34 e produção não o tem. O ensaio fica VERDE (a jornada passou), mas o
+#    lock registra a divergência com o nome do arquivo, e o relatório avisa
+sem34 = {"manifesto": {p: s_ for p, s_ in GERENCIADO_SERVIDO.items() if p != N34}, "ambiente": PROD_IGUAL["ambiente"]}
+r, lock, rel, loc = ensaiar_com(sem34)
+fid = lock.get("fidelidade") or {}
+checar(r == 0 and fid.get("codigo_confere") is False and fid.get("so_ensaio") == [N34],
+       f"deploy pendente deveria gravar a divergência nomeando o arquivo (saída {r}): {fid}")
+checar(N34 in rel and "deploy" in rel.lower(), f"o relatório deveria nomear o arquivo e dizer que falta deploy: {rel[-600:]}")
+checar(lockmod.validar(lock, dt.datetime.now(), 72)[0] == lock["sha256"][:12],
+       "divergência registrada não pode tornar o lock inválido (o deploy pode sair antes de aplicar)")
+
+# c) série de PHP diferente é aviso: não bloqueia o código, mas fica registrada e aparece no relatório
+r, lock, rel, loc = ensaiar_com({**PROD_IGUAL, "ambiente": {**PROD_IGUAL["ambiente"], "php": "8.4.9"}})
+fid = lock.get("fidelidade") or {}
+checar(r == 0 and fid.get("codigo_confere") is True and [d["item"] for d in fid.get("divergencias_ambiente", [])] == ["php"],
+       f"série de PHP diferente deveria ser aviso registrado: {fid}")
+checar("php" in rel.lower() and "8.4.9" in rel, f"o relatório deveria mostrar a divergência de PHP: {rel[-600:]}")
+
+# d) inventário sem a leitura de produção (anterior ao P0-2, ou leitura que falhou): vermelho com motivo, sem derrubar o ensaio
+for rotulo, producao in (("sem o campo", None), ("leitura com erro", {"erro": "manifesto incompleto: 3 linhas lidas de 9"})):
+    r, lock, rel, loc = ensaiar_com(producao)
+    fid = lock.get("fidelidade") or {}
+    checar(r == 0 and fid.get("codigo_confere") is False and fid.get("motivo"),
+           f"[{rotulo}] sem leitura de produção o ensaio segue, com fidelidade vermelha e motivo (saída {r}): {fid}")
+
+# e) o ensaio NÃO consegue ler o próprio código servido (podman, comando ou lista vazia): é falha de preparação.
+#    Sem lock: gastar 20 minutos para gravar um lock que a aplicação recusaria depois seria pior que parar já
+for rotulo, modo in (("leitura quebra", "erro"), ("lista vazia", "vazio")):
+    r, lock, rel, loc = ensaiar_com(PROD_IGUAL, lambda l, m=modo: setattr(l, "falha_manifesto", m))
+    checar(r == 30 and not lock and "falha de preparação" in rel and not any(len(c) > 1 and c[1] == "update" for c in loc.chamadas),
+           f"[{rotulo}] sem ler o código servido o ensaio para na preparação, sem atualizar nada nem gravar lock (saída {r}): {rel[-300:]}")
+# a leitura do fim falha: o ensaio não fecha, e também não grava lock
+r, lock, rel, loc = ensaiar_com(PROD_IGUAL, lambda l: setattr(l, "falha_manifesto", "erro_no_fim"))
+checar(r == 20 and not lock and "falha ao fechar o ensaio" in rel, f"leitura final do código servido que falha não pode gerar lock (saída {r}): {rel[-300:]}")
+
+# f) o ambiente do ensaio não pôde ser lido: o código ainda é comparado, e o ambiente fica sem registro, com motivo
+r, lock, rel, loc = ensaiar_com(PROD_IGUAL, lambda l: setattr(l, "falha_ambiente", True))
+fid = lock.get("fidelidade") or {}
+checar(r == 0 and fid.get("codigo_confere") is True and not fid.get("ambiente_ensaio"),
+       f"ambiente ilegível não pode derrubar a comparação do código (saída {r}): {fid}")
+
+# g) o código servido mudou DURANTE o ensaio (alguém editou o checkout): o manifesto é lido antes e depois, e o lock recusa
+r, lock, rel, loc = ensaiar_com(PROD_IGUAL, lambda l: setattr(l, "muda_codigo_apos", 1))
+checar(loc.leituras_manifesto >= 2, f"o manifesto deveria ser lido no começo e no fim do ensaio ({loc.leituras_manifesto} leitura(s))")
+checar(r == 20 and not lock and "mudou durante o ensaio" in rel,
+       f"código que muda no meio do ensaio invalida o ensaio (saída {r}, lock={bool(lock)}): {rel[-500:]}")
+
+
+# --------------------------------------------------------------------------- #
+# 8b. O código servido é lido DENTRO do contêiner (podman exec), com o mesmo comando que produção roda.
+#     O FakeLocal substitui manifesto_servido, então o método real só é exercitado aqui: uma pasta de teste
+#     faz o papel do wp-content do contêiner, e o comando roda de verdade.
+# --------------------------------------------------------------------------- #
+class LocalServido(ensaio.Local):
+    def __init__(self, pasta: pathlib.Path, conteudo: pathlib.Path):
+        super().__init__(pasta)
+        self.conteudo = conteudo
+        self.chamadas_exec: list[list[str]] = []
+
+    def _exec(self, args, timeout=600):
+        self.chamadas_exec.append(list(args))
+        trocado = [a.replace(fidelidade.RAIZ_CONTEUDO_CONTEINER, str(self.conteudo)) for a in args]
+        return subprocess.run(trocado, capture_output=True, text=True, timeout=timeout)
+
+
+compose = (RAIZ / "local/compose.yml").read_text()
+for sub in ("mu-plugins", "themes/kadence-child"):
+    checar(f":{fidelidade.RAIZ_CONTEUDO_CONTEINER}/{sub}" in compose,
+           f"o wp-content do contêiner (RAIZ_CONTEUDO_CONTEINER) deveria ser onde o compose monta {sub}")
+checar(fidelidade.COMANDO_SERVIDO.startswith(f"cd {fidelidade.RAIZ_CONTEUDO_CONTEINER} && "),
+       f"o comando do contêiner deveria começar entrando no wp-content: {fidelidade.COMANDO_SERVIDO[:60]!r}")
+
+with tempfile.TemporaryDirectory() as tmp8b:
+    base8b = pathlib.Path(tmp8b)
+    conteudo = base8b / "wp-content"
+    arquivos = {
+        "themes/kadence-child/functions.php": "<?php // tema",
+        "themes/kadence-child/snippets/01 com espaco.php": "<?php // 01",
+        "mu-plugins/uonix-core.php": "<?php // core",
+        "mu-plugins/uonix-woocommerce/module.php": "<?php // module",
+        "mu-plugins/uonix-local/mailpit.php": "<?php // so local",
+        "themes/kadence-child/.DS_Store": "lixo do macOS",
+        "plugins/woocommerce/woocommerce.php": "<?php // fora das duas pastas",
+    }
+    for caminho, texto in arquivos.items():
+        (conteudo / caminho).parent.mkdir(parents=True, exist_ok=True)
+        (conteudo / caminho).write_text(texto)
+    esperado = {c: _sha(t) for c, t in arquivos.items() if fidelidade.gerenciado(c)}
+    checar(len(esperado) == 4, f"a árvore de teste deveria ter 4 arquivos gerenciados: {sorted(esperado)}")
+
+    loc = LocalServido(base8b, conteudo)
+    try:
+        medido = ensaio.codigo_servido(loc)
+        checar(medido == esperado, f"o manifesto lido no contêiner deveria ser o do código gerenciado: {sorted(set(medido) ^ set(esperado))}")
+    except Exception as erro:  # noqa: BLE001
+        falhas.append(f"codigo_servido deveria ler a árvore de teste: {type(erro).__name__}: {erro}")
+    checar(len(loc.chamadas_exec) == 1 and loc.chamadas_exec[0][:2] == ["sh", "-c"] and loc.chamadas_exec[0][2:] == [fidelidade.COMANDO_SERVIDO],
+           f"o código servido deveria ser listado por UM `sh -c COMANDO_SERVIDO` dentro do contêiner (via _exec): {loc.chamadas_exec}")
+
+    # sem o wp-content (o contêiner não montou nada): falha de preparação, nunca "lista vazia que confere"
+    sem = LocalServido(base8b, base8b / "nao-existe")
+    try:
+        sem.manifesto_servido()
+        falhas.append("wp-content inexistente no contêiner deveria levantar Falha")
+    except ensaio.Falha as erro:
+        checar("código servido" in str(erro), f"a Falha deveria dizer que não leu o código servido: {erro}")
+
+    # wp-content existe mas sem as duas pastas gerenciadas: a lista vem vazia e isso também é recusado
+    vazio = base8b / "wp-content-vazio"
+    (vazio / "mu-plugins/uonix-local").mkdir(parents=True)
+    (vazio / "mu-plugins/uonix-local/mailpit.php").write_text("local")
+    try:
+        ensaio.codigo_servido(LocalServido(base8b, vazio))
+        falhas.append("contêiner sem código gerenciado deveria ser recusado")
+    except (ensaio.Falha, fidelidade.FidelidadeInvalida):
+        pass
 
 if falhas:
     print("FAIL:")

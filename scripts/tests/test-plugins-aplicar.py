@@ -58,6 +58,12 @@ invalido(lock(itens=[]), "sem itens")
 invalido(lock(itens=[{"slug": "fluent-smtp", "tipo": "plugin", "de": "2.4.1", "para": "2.4.2", "camada": "critica", "aplicacao": "um_por_vez"}]), "não carrega")
 invalido(lock(itens=[{"slug": "../wp-content", "tipo": "plugin", "de": "1", "para": "2", "camada": "comum", "aplicacao": "lote"}]), "slug inválido")
 invalido(lock(itens=[{"slug": "", "tipo": "plugin", "de": "1", "para": "2", "camada": "comum", "aplicacao": "lote"}]), "slug inválido")
+# `$` casa antes de um \n no fim: um slug ou uma versão com quebra de linha viraria duas linhas na LISTA do job remoto
+# ("slug de para camada tipo", uma por linha), e a segunda linha seria lida como outro item.
+for slug_ruim in ("kadence-blocks\n", "x\nfalso 1 2 critica plugin"):
+    invalido(lock(itens=[{"slug": slug_ruim, "tipo": "plugin", "de": "1", "para": "2", "camada": "comum", "aplicacao": "lote"}]), "slug inválido")
+for de, para in (("1.0\n", "2.0"), ("1.0", "2.0\n"), ("1.0", "2.0\nfalso 1 2 critica plugin")):
+    invalido(lock(itens=[{"slug": "pods", "tipo": "plugin", "de": de, "para": para, "camada": "comum", "aplicacao": "lote"}]), "versão de origem ou destino")
 _, linhas_tema = lockmod.validar(lock(itens=[{"slug": "kadence", "tipo": "tema", "de": "1.5.2", "para": "1.5.3", "camada": "critica", "aplicacao": "um_por_vez"}]), AGORA, 72)
 checar(linhas_tema == ["kadence 1.5.2 1.5.3 critica tema"], f"linha de tema errada: {linhas_tema}")
 invalido(lock(itens=[{"slug": "kadence", "tipo": "pacote", "de": "1", "para": "2", "camada": "critica", "aplicacao": "um_por_vez"}]), "só plugins e temas")

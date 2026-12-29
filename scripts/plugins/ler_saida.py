@@ -10,6 +10,12 @@ ausente, JSON inválido, lista de plugins vazia) grava a saída bruta em
 <destino>.bruto.txt para diagnóstico e sai com 1. Nunca produz um inventário
 vazio com sucesso.
 
+O manifesto do código gerenciado (@@MANIFESTO, mais o total @@MANIFESTO_TOTAL impresso depois da
+última linha) e o ambiente (@@AMBIENTE, um JSON com php, wp_cli e db) são opcionais (P0-2) e ficam
+em "producao". Manifesto ilegível vira "producao": {"erro": ...}; ambiente ilegível vira
+"erro_ambiente" ao lado do manifesto. Nenhum dos dois derruba o inventário, que continua valendo
+para o resto da esteira.
+
 Uso: ler_saida.py DESTINO.json < saida-bruta
 """
 from __future__ import annotations
@@ -19,6 +25,9 @@ import pathlib
 import re
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from fidelidade import FidelidadeInvalida, ler_ambiente, ler_manifesto, ler_total, linhas_do_servidor  # noqa: E402
+
 
 class SaidaInvalida(ValueError):
     pass
@@ -27,7 +36,8 @@ class SaidaInvalida(ValueError):
 def separar(texto: str) -> dict:
     partes: dict[str, list[str]] = {}
     atual = None
-    for linha in texto.splitlines():
+    # As linhas são as do servidor (só `\n`): um separador do `str.splitlines()` dentro de um nome (U+2028, NEL, VT...) não parte a linha.
+    for linha in linhas_do_servidor(texto):
         if linha.startswith("@@"):
             atual = linha[2:].strip()
             partes[atual] = []
@@ -48,7 +58,39 @@ def separar(texto: str) -> dict:
     nucleo = _nucleo(partes)
     if nucleo:
         dados["nucleo"] = [nucleo]
+    producao = _producao(partes)
+    if producao is not None:
+        dados["producao"] = producao
     return dados
+
+
+def _producao(partes: dict[str, list[str]]) -> dict | None:
+    """Manifesto do código gerenciado e ambiente (PHP, WP-CLI, banco) de produção (P0-2), ou None se a
+    leitura não os pediu (formato anterior). Um manifesto ou ambiente ilegível não derruba o inventário: o motivo
+    vira dado (`erro`, `erro_ambiente`). O que decide é o manifesto: parcial ele não é guardado (o total que o servidor imprime depois da última linha precisa
+    bater com as linhas lidas, senão uma conexão cortada viraria "só estes arquivos existem") e vira
+    {"erro": motivo}. O ambiente é só aviso: se não puder ser lido, o manifesto vale mesmo assim e o motivo
+    fica em "erro_ambiente" (um `wp eval` desligado em produção não pode apagar a comparação do código)."""
+    if "AMBIENTE" not in partes and "MANIFESTO" not in partes:
+        return None
+    if "MANIFESTO" not in partes:
+        return {"erro": "a leitura trouxe o ambiente mas não o manifesto do código gerenciado"}
+    try:
+        total = "\n".join(partes.get("MANIFESTO_TOTAL", [])).strip()
+        esperado = ler_total(total)
+        linhas = [l for l in partes["MANIFESTO"] if l.strip()]
+        if len(linhas) != esperado:
+            raise FidelidadeInvalida(f"manifesto incompleto: {len(linhas)} linhas lidas de {total}")
+        producao: dict = {"manifesto": ler_manifesto("\n".join(linhas))}
+    except FidelidadeInvalida as erro:
+        return {"erro": str(erro)}
+    try:
+        if "AMBIENTE" not in partes:
+            raise FidelidadeInvalida("a leitura não trouxe o ambiente")
+        producao["ambiente"] = ler_ambiente("\n".join(partes["AMBIENTE"]).strip())
+    except FidelidadeInvalida as erro:
+        producao["erro_ambiente"] = str(erro)
+    return producao
 
 
 def _nucleo(partes: dict[str, list[str]]) -> dict | None:
@@ -88,15 +130,27 @@ def main(argv: list[str]) -> int:
         print(__doc__, file=sys.stderr)
         return 2
     destino = pathlib.Path(argv[0])
-    texto = sys.stdin.read()
+    # Bytes, e não `sys.stdin.read()`: um byte que não é UTF-8 (o nome de um arquivo de produção) vira
+    # UnicodeDecodeError, ou, no locale C, um caractere de escape que quebra ao gravar o `.bruto.txt`. A saída
+    # bruta é guardada como veio, para diagnóstico, seja qual for o locale.
+    entrada = sys.stdin.buffer.read()
+    bruto = destino.with_name(destino.name + ".bruto.txt")
     try:
+        try:
+            texto = entrada.decode("utf-8")
+        except UnicodeDecodeError as erro:
+            raise SaidaInvalida(f"a saída não é texto UTF-8 ({erro.reason}, no byte {erro.start})") from erro
         dados = separar(texto)
     except SaidaInvalida as erro:
-        bruto = destino.with_name(destino.name + ".bruto.txt")
-        bruto.write_text(texto)
+        bruto.write_bytes(entrada)
         print(f"Erro: saída de produção inválida ({erro}). Saída bruta em {bruto}", file=sys.stderr)
         return 1
-    destino.write_text(json.dumps(dados, ensure_ascii=False, indent=1) + "\n")
+    # ASCII (`ensure_ascii=True`): o inventário é lido de volta por vários programas, cada um com o `read_text()` do locale de quem os roda.
+    # Com `ensure_ascii=False` + `write_text()`, um nome UTF-8 válido que o locale não representa (`日本.php` em locale ASCII ou latin-1)
+    # derrubava a gravação com UnicodeEncodeError (traceback, saída 1, sem `.bruto.txt`), e o par substituto solitário que o `json.loads`
+    # aceita (`"\ud800"`) derrubava até em UTF-8. Em ASCII, o arquivo é o mesmo bytes em qualquer locale, o par volta idêntico (`\ud800`) e
+    # nenhum leitor precisa mudar. Os nomes reais são ASCII; o que não for sai escapado (`\u65e5`), e o `json.loads` o devolve igual.
+    destino.write_text(json.dumps(dados, ensure_ascii=True, indent=1) + "\n", encoding="ascii")
     return 0
 
 

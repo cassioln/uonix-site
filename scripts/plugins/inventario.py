@@ -12,11 +12,14 @@ Bandeiras, que levam a saída 10:
 - plugin ou tema instalado sem classificação na política;
 - atualização automática ligada (a esteira deve ser a única via de mudança);
 - versão nova indisponível por requisito de PHP ou WordPress (`update` igual a
-  "unavailable" no WP-CLI).
+  "unavailable" no WP-CLI);
+- deriva (P0-1): a versão instalada é outra que a última aplicação deixou (ou que o Cassio
+  aceitou depois). Foi assim que o WooCommerce 11.3.1 → 11.3.2 entrou em produção sem ensaio,
+  em 2026-12-10. Só com --saidas, a pasta que guarda os logs de aplicação (deriva.py).
 
 Plugin presente na política e ausente de produção é listado, sem bandeira.
 
-Uso: inventario.py --entrada ARQ [--politica ARQ]
+Uso: inventario.py --entrada ARQ [--politica ARQ] [--saidas DIR]
 Saída: 0 sem bandeira, 10 com bandeira, 2 em erro de entrada.
 """
 from __future__ import annotations
@@ -27,6 +30,10 @@ import pathlib
 import re
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import deriva  # noqa: E402
+from fidelidade import sanear  # noqa: E402
+
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
 POLITICA_PADRAO = RAIZ / "ops" / "plugins" / "politica.json"
 IGNORADOS = {"must-use", "dropin"}
@@ -34,7 +41,10 @@ ORDEM = ["critica", "acoplada", "comum", "decisao_pendente", "propria", "nucleo"
 
 
 def maior(versao: str, tipo: str = "plugin") -> int | tuple[int, int] | None:
-    """Major da política: o primeiro número; no núcleo, a série x.y (7.1 -> 7.2) (#448)."""
+    """Major da política: o primeiro número; no núcleo, a série x.y (7.1 -> 7.2) (#448). Versão que não é texto (o WP-CLI
+    devolveu outra coisa) não tem major: é leitura incompleta, e o relatório segue sem a nota de MAJOR."""
+    if not isinstance(versao, str):
+        return None
     if tipo == "nucleo":
         m = re.match(r"\s*v?(\d+)(?:\.(\d+))?", versao or "")
         return (int(m.group(1)), int(m.group(2) or 0)) if m else None
@@ -42,7 +52,7 @@ def maior(versao: str, tipo: str = "plugin") -> int | tuple[int, int] | None:
     return int(m.group(1)) if m else None
 
 
-def relatorio(inventario: dict, politica: dict) -> tuple[list[str], int]:
+def relatorio(inventario: dict, politica: dict, saidas: pathlib.Path | None = None) -> tuple[list[str], int]:
     linhas: list[str] = []
     bandeiras: list[str] = []
     camadas = politica["camadas"]
@@ -57,17 +67,23 @@ def relatorio(inventario: dict, politica: dict) -> tuple[list[str], int]:
                 continue
             instalados.add((chave, nome))
             regra = classificados.get(nome)
+            # Nome, versão e estado vêm do WP-CLI de produção (o cabeçalho do plugin é texto de terceiro) e entram no relatório e nas
+            # bandeiras: uma linha só, sem controle nem formatação e com tamanho limitado, como a deriva já faz. Só a EXIBIÇÃO é
+            # saneada; a lógica (a camada, o major) segue com o valor lido. Sem isso, um `\n` no nome forjava a seção "Bandeiras — 0"
+            # no meio da bandeira real, o ESC ia cru ao terminal e um par substituto solitário (que o JSON aceita) derrubava o `print`.
+            nome_ex, status_ex = sanear(nome, 80), sanear(status, 40)
             if str(item.get("auto_update", "off")).lower() in {"on", "enabled", "true", "1"}:
-                bandeiras.append(f"atualização automática LIGADA: {tipo} {nome}")
+                bandeiras.append(f"atualização automática LIGADA: {tipo} {nome_ex}")
             if regra is None:
-                bandeiras.append(f"sem classificação na política: {tipo} {nome} ({status} {item.get('version', '')})")
+                bandeiras.append(f"sem classificação na política: {tipo} {nome_ex} ({status_ex} {sanear(item.get('version', ''), 60)})")
                 continue
             de, para = item.get("version", ""), item.get("update_version", "")
+            de_ex, para_ex = sanear(de, 60), sanear(para, 60)
             camada = regra["camada"]
             if item.get("update") == "unavailable":
                 # Há versão nova, mas ela exige PHP ou WordPress acima do site.
-                por_camada[camada].append(f"- {tipo} `{nome}` {de} → {para or '?'} **INDISPONÍVEL** (requisito de PHP/WP)")
-                bandeiras.append(f"atualização indisponível por requisito: {tipo} {nome} {de} -> {para or '?'}")
+                por_camada[camada].append(f"- {tipo} `{nome_ex}` {de_ex} → {para_ex or '?'} **INDISPONÍVEL** (requisito de PHP/WP)")
+                bandeiras.append(f"atualização indisponível por requisito: {tipo} {nome_ex} {de_ex} -> {para_ex or '?'}")
                 continue
             if item.get("update") not in {"available", "true", True}:
                 continue
@@ -75,10 +91,10 @@ def relatorio(inventario: dict, politica: dict) -> tuple[list[str], int]:
             if maior(de, tipo) is not None and maior(para, tipo) is not None and maior(para, tipo) > maior(de, tipo):
                 nota = " **MAJOR**"
                 if camadas[camada]["major"] == "bloqueia":
-                    bandeiras.append(f"major em camada {camada}: {nome} {de} -> {para} (exige decisão)")
+                    bandeiras.append(f"major em camada {camada}: {nome_ex} {de_ex} -> {para_ex} (exige decisão)")
             if camadas[camada]["aplicacao"] == "nunca":
                 nota += " (não atualizar pela esteira)"
-            por_camada[camada].append(f"- {tipo} `{nome}` {de} → {para}{nota}")
+            por_camada[camada].append(f"- {tipo} `{nome_ex}` {de_ex} → {para_ex}{nota}")
 
     for camada in ORDEM:
         regra = camadas[camada]
@@ -96,6 +112,14 @@ def relatorio(inventario: dict, politica: dict) -> tuple[list[str], int]:
         linhas.extend(f"- {a}" for a in sorted(ausentes))
         linhas.append("")
 
+    if saidas is not None:
+        base = deriva.carregar_base(saidas)
+        cmp = deriva.comparar_inventario(base, inventario, politica)
+        linhas.extend(deriva.linhas_inventario(cmp, base))
+        linhas.append("")
+        # A instrução de como aceitar fica na seção da deriva; aqui só entra o que é bandeira.
+        bandeiras.extend(f"deriva: {d['tipo']} {d['slug']} esperado {d['esperado']}, atual {d['atual']}" for d in cmp["derivas"])
+
     linhas.append(f"## Bandeiras — {len(bandeiras)}")
     linhas.extend(f"- {b}" for b in bandeiras)
     if not bandeiras:
@@ -107,17 +131,24 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--entrada", required=True, type=pathlib.Path)
     parser.add_argument("--politica", type=pathlib.Path, default=POLITICA_PADRAO)
+    parser.add_argument("--saidas", type=pathlib.Path, default=None, help="pasta com os logs de aplicação, para comparar a deriva")
     args = parser.parse_args(argv)
     try:
         inventario = json.loads(args.entrada.read_text())
         politica = json.loads(args.politica.read_text())
-    except (OSError, ValueError) as erro:
+    except (OSError, ValueError, RecursionError) as erro:
+        # RecursionError: um JSON aninhado fundo demais estoura a pilha do Python 3.9 a 3.12 (medido); o 3.14 devolve o valor.
         print(f"ERRO: entrada ou política ilegível: {erro}")
+        return 2
+    try:
+        deriva.validar_inventario(inventario)
+    except deriva.DerivaInvalida as erro:
+        print(f"ERRO: {erro}")
         return 2
     if not isinstance(inventario.get("plugins"), list) or not inventario["plugins"]:
         print("ERRO: inventário sem lista de plugins; a leitura de produção falhou?")
         return 2
-    linhas, codigo = relatorio(inventario, politica)
+    linhas, codigo = relatorio(inventario, politica, args.saidas)
     print("\n".join(linhas))
     return codigo
 

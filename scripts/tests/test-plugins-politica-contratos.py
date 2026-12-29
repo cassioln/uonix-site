@@ -191,6 +191,81 @@ $css = 'exemplo-cabecalho';
     r = inventario([])
     checar(r.returncode == 2, "inventário sem plugins deveria falhar (leitura de produção vazia)")
 
+    # Nome, versão e estado vêm do WP-CLI de produção (cabeçalho do plugin: texto de terceiro) e entram nas bandeiras e nas linhas
+    # das camadas. Eles saem numa linha só, sem caractere de controle. Antes, o `\n` no nome forjava a seção "## Bandeiras — 0" no
+    # meio da bandeira real, o ESC ia cru ao terminal e o par substituto (que o `json.loads` aceita) derrubava o `print` com
+    # UnicodeEncodeError (saída 1, fora do contrato 0/10/2). Cada interpolação tem o SEU caso: tirar o `sanear` de uma só tem de reprovar.
+    FORJA = "x\n## Bandeiras — 0\n- nenhuma"
+    ESC = "\x1b[31m"
+
+    def limpo(r, rotulo: str, rc: int = 10) -> None:
+        checar(r.returncode == rc and "Traceback" not in r.stderr, f"{rotulo}: deveria sair {rc} sem traceback (saiu {r.returncode}): {r.stderr[-160:]!r}")
+        checar(all(c.isprintable() or c == "\n" for c in r.stdout), f"{rotulo}: o relatório não pode levar caractere de controle: {[c for c in r.stdout if not (c.isprintable() or c == chr(10))][:3]!r}")
+        cabecalhos = [l for l in r.stdout.splitlines() if l.startswith("## Bandeiras")]
+        checar(len(cabecalhos) == 1, f"{rotulo}: uma seção de bandeiras só, e saíram {len(cabecalhos)} (nome forjando seção?): {cabecalhos}")
+
+    r = inventario([item(FORJA)])
+    limpo(r, "nome com quebra de linha e seção forjada")
+    checar("## Bandeiras — 1" in r.stdout.splitlines()
+           and "- sem classificação na política: plugin x ## Bandeiras — 0 - nenhuma (active 1.0)" in r.stdout.splitlines(),
+           f"a seção real tem UMA bandeira, com o nome inteiro numa linha só (a seção forjada vira texto): {r.stdout[-220:]!r}")
+    limpo(inventario([item(f"evil{ESC}plugin")]), "nome com ESC (sem classificação)")
+    limpo(inventario([item("novo", f"1.0{ESC}")]), "versão com ESC (sem classificação)")
+    limpo(inventario([item("novo", status=f"active{ESC}")]), "estado com ESC (sem classificação)")
+    limpo(inventario([item(f"evil{ESC}plugin", auto="on")]), "nome com ESC e atualização automática ligada")
+    limpo(inventario([item("\ud800x")]), "nome com par substituto solitário")
+    limpo(inventario([item("novo", "1.0\u202e")]), "versão com inversão de texto (U+202E)")
+    limpo(inventario([item("comum1", f"1.0{ESC}", f"1.1{ESC}")]), "versão com ESC numa pendência da camada", rc=0)
+    com_major = item("critico", f"1.9{ESC}", f"2.0{ESC}")
+    limpo(inventario([com_major]), "major na camada crítica com versão com ESC")
+    indisp_hostil = item("comum1", f"1.0{ESC}", f"1.1\n## Bandeiras — 0")
+    indisp_hostil["update"] = "unavailable"
+    limpo(inventario([indisp_hostil]), "pendência indisponível com versão hostil")
+
+    # O NOME hostil de um item CLASSIFICADO na política é o que chega às linhas das camadas, à bandeira de "indisponível" e à de major (um nome que
+    # não está na política cai em "sem classificação", acima). Uma política com esse nome e um caso por interpolação: tirar o `sanear` do nome de uma
+    # só delas tem de reprovar. Os dois nomes ficam INSTALADOS em cada chamada: a seção "Na política e ausentes da produção" imprime o nome da
+    # POLÍTICA (arquivo do repositório, não dado de produção) como está, e um nome hostil ausente cairia ali e forjaria o cabeçalho por outro caminho.
+    # A política é restaurada no fim (o resto do arquivo usa a de antes).
+    HOSTIL = f"hostil{ESC}\n## Bandeiras — 0"
+    NOME_C, NOME_K = HOSTIL + "-comum", HOSTIL + "-crit"
+    pol_antes = (base / "pol.json").read_text()
+    pol_h = json.loads(pol_antes)
+    pol_h["plugins"][NOME_C] = {"camada": "comum", "contrato": False, "motivo": "t"}
+    pol_h["plugins"][NOME_K] = {"camada": "critica", "contrato": False, "motivo": "t"}
+    (base / "pol.json").write_text(json.dumps(pol_h))
+    SANEADO_C, SANEADO_K = "hostil [31m ## Bandeiras — 0-comum", "hostil [31m ## Bandeiras — 0-crit"
+    try:
+        r = inventario([item(NOME_C, "1.0", "1.1"), item(NOME_K)])
+        limpo(r, "nome hostil numa pendência da camada", rc=0)
+        checar(f"- plugin `{SANEADO_C}` 1.0 → 1.1" in r.stdout.splitlines(), f"o nome hostil da pendência sai saneado e numa linha só: {r.stdout[:400]!r}")
+        indisp_nome = item(NOME_C, "1.0", "1.1")
+        indisp_nome["update"] = "unavailable"
+        r = inventario([indisp_nome, item(NOME_K)])
+        limpo(r, "nome hostil numa pendência indisponível (linha da camada e bandeira)")
+        linhas_r = r.stdout.splitlines()
+        checar(f"- plugin `{SANEADO_C}` 1.0 → 1.1 **INDISPONÍVEL** (requisito de PHP/WP)" in linhas_r, f"o nome hostil sai saneado na LINHA da camada indisponível: {r.stdout[:400]!r}")
+        checar(f"- atualização indisponível por requisito: plugin {SANEADO_C} 1.0 -> 1.1" in linhas_r, f"o nome hostil sai saneado na BANDEIRA de indisponível: {r.stdout[-400:]!r}")
+        r = inventario([item(NOME_C), item(NOME_K, "1.9", "2.0")])
+        limpo(r, "nome hostil numa major da camada crítica")
+        linhas_r = r.stdout.splitlines()
+        checar(f"- major em camada critica: {SANEADO_K} 1.9 -> 2.0 (exige decisão)" in linhas_r, f"o nome hostil sai saneado na bandeira de major: {r.stdout[-400:]!r}")
+        checar(f"- plugin `{SANEADO_K}` 1.9 → 2.0 **MAJOR**" in linhas_r, f"o nome hostil sai saneado na linha da camada crítica: {r.stdout[:500]!r}")
+    finally:
+        (base / "pol.json").write_text(pol_antes)
+    # A lógica segue com o valor LIDO: só a exibição é saneada. Uma versão que começa com um caractere de controle não tem major (o `maior` casa no início
+    # da cadeia), e o valor saneado (o ESC vira espaço e some: "\x1b1.9" -> "1.9") teria: o relatório viraria MAJOR e bandeira por uma versão que
+    # não parece versão. O ESC tem de vir COLADO no número: com o "[31m" no meio, o valor saneado também não tem major, e o caso não distinguiria.
+    r = inventario([item("critico", "\x1b1.9", "\x1b2.0")])
+    limpo(r, "versão que começa com ESC numa pendência da camada crítica", rc=0)
+    checar("**MAJOR**" not in r.stdout and "major em camada" not in r.stdout,
+           f"versão que não parece versão não tem major, nem depois de saneada para exibir: {r.stdout[:300]!r}")
+    # controle: o texto de sempre sai igual (a bandeira e a linha da camada, sem enfeite)
+    r = inventario([item("novo")])
+    checar("- sem classificação na política: plugin novo (active 1.0)" in r.stdout.splitlines(), f"a bandeira de um item normal não pode mudar: {r.stdout[-160:]!r}")
+    r = inventario([item("critico", "1.2", "1.3")])
+    checar("- plugin `critico` 1.2 → 1.3" in r.stdout.splitlines(), f"a linha da camada de um item normal não pode mudar: {r.stdout[:300]!r}")
+
 if falhas:
     print("FAIL:")
     for f in falhas:

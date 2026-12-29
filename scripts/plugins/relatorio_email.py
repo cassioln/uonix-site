@@ -154,7 +154,9 @@ def ler_json(caminho: pathlib.Path) -> dict:
 
 _VERSAO_MARCADA = re.compile(r"^@@VERSAO (\S+) (\S+)$")
 _VERSAO_VALIDA = re.compile(r"^[0-9][0-9A-Za-z.+_-]*$")
-_STATUS_FINAL = re.compile(r"^@@STATUS=\d+$", re.M)
+# `[0-9]`: o `\d` casa dígito de qualquer escrita (٠ é 0), e o código de saída que o job imprime é ASCII. O `$` com `re.M` é o
+# fim da linha, que é o que se quer aqui (a linha do status vem no meio de um log).
+_STATUS_FINAL = re.compile(r"^@@STATUS=[0-9]+$", re.M)
 
 
 def versoes_finais(log: str) -> dict[str, str]:
