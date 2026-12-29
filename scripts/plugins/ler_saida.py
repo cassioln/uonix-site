@@ -26,7 +26,7 @@ import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fidelidade import FidelidadeInvalida, ler_ambiente, ler_manifesto  # noqa: E402
+from fidelidade import FidelidadeInvalida, ler_ambiente, ler_manifesto, ler_total  # noqa: E402
 
 
 class SaidaInvalida(ValueError):
@@ -65,8 +65,8 @@ def separar(texto: str) -> dict:
 
 def _producao(partes: dict[str, list[str]]) -> dict | None:
     """Manifesto do código gerenciado e ambiente (PHP, WP-CLI, banco) de produção (P0-2), ou None se a
-    leitura não os pediu (formato anterior). Falha aqui NUNCA derruba o inventário. O que decide é o
-    manifesto: parcial ele não é guardado (o total que o servidor imprime depois da última linha precisa
+    leitura não os pediu (formato anterior). Um manifesto ou ambiente ilegível não derruba o inventário: o motivo
+    vira dado (`erro`, `erro_ambiente`). O que decide é o manifesto: parcial ele não é guardado (o total que o servidor imprime depois da última linha precisa
     bater com as linhas lidas, senão uma conexão cortada viraria "só estes arquivos existem") e vira
     {"erro": motivo}. O ambiente é só aviso: se não puder ser lido, o manifesto vale mesmo assim e o motivo
     fica em "erro_ambiente" (um `wp eval` desligado em produção não pode apagar a comparação do código)."""
@@ -76,10 +76,9 @@ def _producao(partes: dict[str, list[str]]) -> dict | None:
         return {"erro": "a leitura trouxe o ambiente mas não o manifesto do código gerenciado"}
     try:
         total = "\n".join(partes.get("MANIFESTO_TOTAL", [])).strip()
-        if not total.isdigit():
-            raise FidelidadeInvalida("o servidor não informou o total de arquivos do manifesto (conexão cortada?)")
+        esperado = ler_total(total)
         linhas = [l for l in partes["MANIFESTO"] if l.strip()]
-        if len(linhas) != int(total):
+        if len(linhas) != esperado:
             raise FidelidadeInvalida(f"manifesto incompleto: {len(linhas)} linhas lidas de {total}")
         producao: dict = {"manifesto": ler_manifesto("\n".join(linhas))}
     except FidelidadeInvalida as erro:
@@ -130,12 +129,19 @@ def main(argv: list[str]) -> int:
         print(__doc__, file=sys.stderr)
         return 2
     destino = pathlib.Path(argv[0])
-    texto = sys.stdin.read()
+    # Bytes, e não `sys.stdin.read()`: um byte que não é UTF-8 (o nome de um arquivo de produção) vira
+    # UnicodeDecodeError, ou, no locale C, um caractere de escape que quebra ao gravar o `.bruto.txt`. A saída
+    # bruta é guardada como veio, para diagnóstico, seja qual for o locale.
+    entrada = sys.stdin.buffer.read()
+    bruto = destino.with_name(destino.name + ".bruto.txt")
     try:
+        try:
+            texto = entrada.decode("utf-8")
+        except UnicodeDecodeError as erro:
+            raise SaidaInvalida(f"a saída não é texto UTF-8 ({erro.reason}, no byte {erro.start})") from erro
         dados = separar(texto)
     except SaidaInvalida as erro:
-        bruto = destino.with_name(destino.name + ".bruto.txt")
-        bruto.write_text(texto)
+        bruto.write_bytes(entrada)
         print(f"Erro: saída de produção inválida ({erro}). Saída bruta em {bruto}", file=sys.stderr)
         return 1
     destino.write_text(json.dumps(dados, ensure_ascii=False, indent=1) + "\n")

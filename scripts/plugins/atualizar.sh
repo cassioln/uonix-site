@@ -150,12 +150,14 @@ printf '\n@@FIM\n'"
 # hospedagem usa para `ssh host 'comando'`, e o dash do CI e o bash em modo POSIX recusam `<(...)`. Um
 # sha256sum por lote de arquivos (find -exec ... +), e não um por arquivo. O total é impresso DEPOIS da
 # lista: se a conexão cortar no meio, ele não chega ou não bate. O `|| true` não deixa uma falha aqui
-# derrubar o inventário (quem decide é ler_saida.py).
+# derrubar o inventário (quem decide é ler_saida.py). O stderr do `find` e do `sha256sum` entra na lista (`2>&1`):
+# um arquivo ou uma pasta ilegível (`Permission denied`) só se mostra ali, e engolido ele deixava o manifesto
+# "completo" sem aquele arquivo. Com a reclamação na lista, a leitura é recusada e diz qual arquivo.
 comando_manifesto() {
   local base
   base="$(printf '%q' "$LOCAWEB_DOCUMENT_ROOT/wp-content")"
   cat <<EOF
-( cd ${base} 2>/dev/null && { echo '@@MANIFESTO'; find themes/kadence-child mu-plugins -type f -exec sha256sum {} + 2>/dev/null | LC_ALL=C sort -k2 | awk '{ print } END { print "@@MANIFESTO_TOTAL"; print NR }'; }; ) || true
+( cd ${base} 2>/dev/null && { echo '@@MANIFESTO'; find themes/kadence-child mu-plugins -type f -exec sha256sum {} + 2>&1 | LC_ALL=C sort -k2 | awk '{ print } END { print "@@MANIFESTO_TOTAL"; print NR }'; }; ) || true
 EOF
 }
 

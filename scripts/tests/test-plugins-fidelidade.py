@@ -2,8 +2,8 @@
 """Fidelidade entre o ensaio e produção (P0-2): o ensaio só vale para o que produção de fato roda.
 
 Em 2026-11-25 o WooCommerce 11.3.1 só passou na jornada com o mu-plugin 34 do master, que ainda não
-estava em produção. Nada na esteira comparava o código gerenciado nem o ambiente: quem percebeu fui eu,
-lendo o log. Aqui: o manifesto do código gerenciado de produção contra o que o contêiner do ensaio serve,
+estava em produção. Nada na esteira comparava o código gerenciado nem o ambiente: a diferença só apareceu na
+leitura manual do log. Aqui: o manifesto do código gerenciado de produção contra o que o contêiner do ensaio serve,
 o ambiente (PHP, WP-CLI, MariaDB), o que o lock grava e o que `aplicar-producao` recusa.
 
 Sem rede, sem Podman e sem SSH."""
@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -107,6 +108,33 @@ for vazio in ("", "\n\n", extra_local):
     except fidelidade.FidelidadeInvalida:
         pass
 
+# O nome de um arquivo gerenciado vai cru para o lock selado, o relatório e o stderr: com caractere de controle (ESC,
+# BEL), de formatação (U+202E inverte o texto, U+200B é invisível), espaço que não é o comum ou tamanho absurdo, a
+# leitura é recusada, nomeando o arquivo já saneado. Nome estranho FORA do escopo gerenciado (um `uonix-local` do
+# servidor) segue ignorado: não faz parte do que o deploy publica.
+# A fronteira é escrita com números LITERAIS (200 cabe, 201 não), e não lida da constante: um teste que lê o limite do
+# código muda junto com ele e não prova nada sobre o limite. O maior caminho real do repositório é conferido na seção 4.
+PREFIXO = "themes/kadence-child/"
+for rotulo, caminho in (("ESC", "themes/kadence-child/\x1b[31mvermelho.php"), ("BEL", "themes/kadence-child/a\x07.php"),
+                        ("inversão U+202E", "themes/kadence-child/a\u202egpj.php"), ("invisível U+200B", "themes/kadence-child/a\u200b.php"),
+                        ("NBSP", "themes/kadence-child/a\u00a0b.php"), ("tabulação", "themes/kadence-child/a\tb.php"),
+                        ("201 caracteres", PREFIXO + "x" * (201 - len(PREFIXO))),
+                        ("absurdo, 3525 caracteres", PREFIXO + "x" * (3525 - len(PREFIXO)))):
+    try:
+        fidelidade.ler_manifesto(f"{h('k')}  themes/kadence-child/ok.php\n{h(rotulo)}  {caminho}\n")
+        falhas.append(f"nome de arquivo estranho ({rotulo}) deveria recusar a leitura")
+    except fidelidade.FidelidadeInvalida as erro:
+        mensagem = str(erro)
+        checar(mensagem.isprintable() and len(mensagem) < 400 and "nome" in mensagem,
+               f"a recusa de nome estranho ({rotulo}) deveria ser uma linha curta, sem controle, e falar do nome: {mensagem[:200]!r}")
+for rotulo, caminho in (("acentuado", "themes/kadence-child/ação.php"), ("espaço comum", "themes/kadence-child/a b.php"),
+                        ("150 caracteres", PREFIXO + "x" * (150 - len(PREFIXO))),
+                        ("200 caracteres, no limite", PREFIXO + "x" * (200 - len(PREFIXO)))):
+    m = fidelidade.ler_manifesto(f"{h(rotulo)}  {caminho}\n")
+    checar(m == {caminho: h(rotulo)}, f"nome legítimo ({rotulo}) deveria ser aceito: {m}")
+checar(fidelidade.ler_manifesto(f"{h('k')}  themes/kadence-child/ok.php\n{h('z')}  mu-plugins/uonix-local/\x1b[31m.php\n") == {"themes/kadence-child/ok.php": h("k")},
+       "nome estranho fora do escopo gerenciado é ignorado, e não recusa a leitura")
+
 # --------------------------------------------------------------------------- #
 # 3. comparação: nomeia o que diverge, nos dois sentidos
 # --------------------------------------------------------------------------- #
@@ -153,6 +181,54 @@ with tempfile.TemporaryDirectory() as tmp:
         real = arvore_repositorio(RAIZ)
         checar(real == do_bundle, "o escopo do fidelidade.py divergiu do bundle de deploy: "
                f"só no bundle {sorted(set(do_bundle) - set(real))[:3]}, só no meu {sorted(set(real) - set(do_bundle))[:3]}")
+        # O limite de tamanho do nome não pode recusar o código que já existe: o maior caminho real tem de caber nele.
+        maior_real = max(real, key=len)
+        checar(len(maior_real) <= fidelidade.LIMITE_CAMINHO and all(c.isprintable() for c in real),
+               f"o maior caminho do código gerenciado ({len(maior_real)} caracteres: {maior_real}) tem de caber no limite ({fidelidade.LIMITE_CAMINHO}) e todos têm de ser imprimíveis")
+
+# O mesmo vale com LIXO no meio da árvore, e não só uma árvore limpa: o `rsync --exclude='._*'` do bundle exclui
+# a PASTA inteira (e tudo o que há dentro) quando o nome dela começa por `._` ou é `.DS_Store`; `gerenciado()` só
+# olhava o nome do arquivo, e `themes/kadence-child/._dir/x.php` contava como gerenciado. O ensaio, que lê o que o
+# contêiner serve, e a produção, que só recebe o bundle, discordariam do que "faz parte do código".
+with tempfile.TemporaryDirectory() as tmp:
+    raiz = pathlib.Path(tmp) / "raiz"
+    (raiz / "scripts").mkdir(parents=True)
+    shutil.copy(RAIZ / "scripts/prepare-deploy-bundle.sh", raiz / "scripts/prepare-deploy-bundle.sh")
+    arquivos = {
+        "themes/kadence-child/style.css": "/* tema */",
+        "themes/kadence-child/snippets/01.php": "<?php // 01",
+        "themes/kadence-child/._pasta-do-mac/x.php": "<?php // some com a pasta",
+        "themes/kadence-child/.DS_Store/dentro.php": "<?php // some com a pasta",
+        "themes/kadence-child/snippets/._outra/fundo/y.php": "<?php // some com a pasta",
+        "themes/kadence-child/._arquivo.php": "<?php // ._ solto",
+        "themes/kadence-child/nome._com-ponto.php": "<?php // fica: o ._ não está no começo",
+        "mu-plugins/uonix-core.php": "<?php // core",
+        "mu-plugins/uonix-modulo/module.php": "<?php // modulo",
+        "mu-plugins/uonix-modulo/._lixo/z.php": "<?php // some com a pasta",
+        "mu-plugins/uonix-modulo/.DS_Store": "x",
+        "mu-plugins/uonix-local/mailpit.php": "<?php // nunca vai",
+    }
+    for caminho, conteudo in arquivos.items():
+        (raiz / caminho).parent.mkdir(parents=True, exist_ok=True)
+        (raiz / caminho).write_text(conteudo)
+    bundle = pathlib.Path(tmp) / "bundle-sujo"
+    r = subprocess.run(["bash", str(raiz / "scripts/prepare-deploy-bundle.sh"), "--environment=production", f"--output={bundle}"],
+                       capture_output=True, text=True)
+    checar(r.returncode == 0, f"prepare-deploy-bundle.sh falhou na árvore com lixo: {r.stderr[-200:]}")
+    if r.returncode == 0:
+        do_bundle = {}
+        for linha in (bundle / "manifest.sha256").read_text().splitlines():
+            sha, caminho = linha.split("  ", 1)
+            do_bundle[caminho.replace("theme/", "themes/kadence-child/", 1) if caminho.startswith("theme/") else caminho] = sha
+        real = arvore_repositorio(raiz)
+        checar(real == do_bundle, "com pastas ._*/.DS_Store no meio da árvore o escopo do fidelidade.py divergiu do bundle: "
+               f"só no bundle {sorted(set(do_bundle) - set(real))[:3]}, só no meu {sorted(set(real) - set(do_bundle))[:3]}")
+        checar("themes/kadence-child/nome._com-ponto.php" in real, "um nome que só CONTÉM `._` (não começa por ele) continua gerenciado")
+for caminho in ("themes/kadence-child/._dir/x.php", "themes/kadence-child/a/._b/c.php", "themes/kadence-child/.DS_Store/x.php",
+                "mu-plugins/uonix-woocommerce/._lixo/x.php", "mu-plugins/uonix-woocommerce/sub/.DS_Store/x.php"):
+    checar(fidelidade.gerenciado(caminho) is False, f"gerenciado({caminho!r}) deveria ser False: o rsync exclui a pasta inteira")
+for caminho in ("themes/kadence-child/nome._com-ponto.php", "themes/kadence-child/a/b._c/d.php", "themes/kadence-child/.DS_Store.bak"):
+    checar(fidelidade.gerenciado(caminho) is True, f"gerenciado({caminho!r}) deveria ser True: o nome não começa por `._` nem é `.DS_Store`")
 
 # --------------------------------------------------------------------------- #
 # 5. ambiente de produção
@@ -218,7 +294,10 @@ checar(len(vermelho["so_ensaio"]) == 20 and vermelho["total_so_ensaio"] == 60, f
 #    ensaio é informação: quem decide é a leitura de produção na hora de aplicar, porque o deploy
 #    pendente pode ter saído depois do ensaio (e refazer 20 minutos de ensaio por isso seria à toa).
 # --------------------------------------------------------------------------- #
-checar(fidelidade.formato_invalido(None) is None, "lock antigo, sem o campo, não é recusado")
+# O lock anterior ao P0-2 é o que NÃO TEM o campo (seção 9). O campo presente e nulo não é lock antigo: o ensaio
+# de hoje sempre grava um objeto, e `null` é um lock mexido ou gravado por um código que não é este.
+checar(fidelidade.formato_invalido(None) is not None and "nul" in fidelidade.formato_invalido(None),
+       f"fidelidade presente e nula é malformada, e a recusa diz que é nula: {fidelidade.formato_invalido(None)!r}")
 for rotulo, valor in (("verde", ok), ("com divergência", ruim), ("sem a leitura de produção", sem_leitura), ("com erro de leitura", com_erro)):
     checar(fidelidade.formato_invalido(valor) is None, f"fidelidade {rotulo} e bem formada: não pode ser recusada pelo lock ({fidelidade.formato_invalido(valor)})")
 for estranho in ({"codigo_confere": "sim", "manifesto_sha256": "a" * 64}, {}, {"codigo_confere": True},
@@ -278,6 +357,11 @@ try:
     falhas.append("lock com fidelidade malformada deveria ser recusado")
 except lockmod.LockInvalido as erro:
     checar("fidelidade" in str(erro), f"a recusa deveria dizer que é a fidelidade: {erro}")
+try:
+    lockmod.validar(lock_com(None), AGORA, 72)
+    falhas.append("lock com \"fidelidade\": null deveria ser recusado: lock anterior ao P0-2 é o que não tem o campo")
+except lockmod.LockInvalido as erro:
+    checar("fidelidade" in str(erro), f"a recusa do campo nulo deveria dizer que é a fidelidade: {erro}")
 adulterado = lock_com(ruim)
 adulterado["fidelidade"] = ok
 try:
@@ -345,6 +429,22 @@ with tempfile.TemporaryDirectory() as tmp:
     arq_antigo.write_text(json.dumps(lock_com(...), ensure_ascii=False, indent=1))
     r = subprocess.run([sys.executable, script, "conferir", "--lock", str(arq_antigo), "--resposta-bruta"], input="JANELA-ABERTA\n", capture_output=True, text=True)
     checar(r.returncode == 0 and "AVISO" in r.stdout, f"lock antigo não precisa do manifesto na resposta (saiu {r.returncode}): {r.stdout} {r.stderr}")
+    # O `conferir` decide "aplicar ou não" e não pode depender de o `lock.py validar` ter rodado antes: lock que não é
+    # um objeto, ou com o campo presente e nulo ou malformado, sai 2 (e nunca 0 com aviso de "lock antigo").
+    for rotulo, corpo in (("campo nulo", '{"fidelidade": null}'), ("lock que é uma lista", "[]"), ("lock que é um número", "7"),
+                          ("lock que é texto", '"ok"'), ("lock nulo", "null"), ("campo em texto", '{"fidelidade": "ok"}'),
+                          ("campo vazio", '{"fidelidade": {}}')):
+        ruim_arq = pathlib.Path(tmp) / "malformado.json"
+        ruim_arq.write_text(corpo)
+        for extra in ([], ["--resposta-bruta"]):
+            r = subprocess.run([sys.executable, script, "conferir", "--lock", str(ruim_arq), *extra], input=ssh_ok() if extra else bruto_igual,
+                               capture_output=True, text=True)
+            checar(r.returncode == 2 and r.stdout == "" and "Traceback" not in r.stderr,
+                   f"CLI conferir com {rotulo} {extra} deveria sair 2, sem stdout nem traceback (saiu {r.returncode}): {r.stdout!r} {r.stderr[-160:]!r}")
+    sem_campo = pathlib.Path(tmp) / "sem-campo.json"
+    sem_campo.write_text("{}")
+    r = subprocess.run([sys.executable, script, "conferir", "--lock", str(sem_campo), "--resposta-bruta"], input="JANELA-ABERTA\n", capture_output=True, text=True)
+    checar(r.returncode == 0 and "AVISO" in r.stdout, f"o lock SEM o campo continua sendo o lock anterior ao P0-2 (saiu {r.returncode}): {r.stdout} {r.stderr}")
 
 # --------------------------------------------------------------------------- #
 # 10b. extrair_manifesto: o que a conexão do aplicar-producao devolve depois de JANELA-ABERTA
@@ -435,6 +535,79 @@ for rotulo, texto in (
     checar(not (isinstance(prod, dict) and "manifesto" in prod), f"ler_saida [{rotulo}]: não pode guardar manifesto parcial")
 
 # --------------------------------------------------------------------------- #
+# 11b. saída de produção hostil ou quebrada: o texto que vem de fora não derruba a leitura com traceback.
+#      `ler_saida.py` sai 1 com a saída bruta guardada e `fidelidade.py` sai 2; nunca o traceback do Python
+#      (que sai 1 e, no `conferir`, estaria fora do contrato 0/2). Três defeitos medidos antes da correção:
+#      um byte que não é UTF-8 no caminho de um arquivo (UnicodeDecodeError no stdin, ou UnicodeEncodeError ao
+#      guardar o `.bruto.txt` em outro locale), um JSON do ambiente aninhado fundo demais (RecursionError no
+#      Python 3.9 a 3.12; o 3.14 não estoura) e o total do manifesto com dígito sobrescrito ("²"), que
+#      `str.isdigit()` aceita e `int()` recusa (ValueError).
+# --------------------------------------------------------------------------- #
+LINHA_A = f"{h('a')}  themes/kadence-child/a.php"
+FUNDO = "[" * 100000 + "]" * 100000
+LEITURA_BYTE_RUIM = (BASE + f"@@AMBIENTE\n{json.dumps(AMB_PROD)}\n@@MANIFESTO\n{LINHA_A}\n").encode() \
+    + f"{h('b')}  themes/kadence-child/b".encode() + b"\xff.php\n@@MANIFESTO_TOTAL\n2\n@@FIM\n"
+RESPOSTA_BYTE_RUIM = f"JANELA-ABERTA\n@@MANIFESTO\n{LINHA_A}\n{h('b')}  themes/kadence-child/b".encode() \
+    + b"\xff.php\n@@MANIFESTO_TOTAL\n2\n"
+
+
+def sem_traceback(r, rotulo, aceitos):
+    checar(b"Traceback" not in r.stderr, f"{rotulo}: não pode sair com traceback: {r.stderr[-240:]!r}")
+    checar(r.returncode in aceitos, f"{rotulo}: saída {r.returncode} fora do contrato {aceitos}: {r.stderr[-240:]!r}")
+
+
+# a) o ambiente aninhado fundo é só aviso (erro_ambiente) e o manifesto vale, no 3.9 e no 3.14 (as versões em que o teste rodou)
+d_fundo = ler_saida.separar(com(ambiente=FUNDO))
+checar(d_fundo["producao"].get("manifesto") == ENS and "ambiente" not in d_fundo["producao"]
+       and d_fundo["producao"].get("erro_ambiente"),
+       f"ambiente aninhado fundo deveria virar erro_ambiente e deixar o manifesto valer: {d_fundo.get('producao')}")
+try:
+    fidelidade.ler_ambiente(FUNDO)
+    falhas.append("ler_ambiente deveria recusar um JSON aninhado fundo demais")
+except fidelidade.FidelidadeInvalida:
+    pass
+
+# b) o total do manifesto só vale com dígitos ASCII e de tamanho razoável, nos dois leitores. Um número de dez
+#    dígitos ou mais (ou de milhares, que o `int()` recusa com ValueError acima de 4300 dígitos: medido no 3.9.20, 3.11.11, 3.12.8
+#    e 3.14.5) é recusado
+#    como total inválido, com mensagem curta: nunca "manifesto incompleto: 1 linha lida de 99999...", que
+#    carregaria o número inteiro para o inventário e para o relatório.
+for total in ("²", "①", "٣", "１", "9" * 10, "9" * 5000):
+    rotulo = total if len(total) < 20 else f"{total[0]}x{len(total)}"
+    try:
+        fidelidade.extrair_manifesto(f"JANELA-ABERTA\n@@MANIFESTO\n{LINHA_A}\n@@MANIFESTO_TOTAL\n{total}\n")
+        falhas.append(f"extrair_manifesto aceitou o total {rotulo!r}")
+    except fidelidade.FidelidadeInvalida as erro:
+        checar(len(str(erro)) < 300 and "total" in str(erro), f"extrair_manifesto, total {rotulo!r}: a mensagem deveria ser curta e falar do total: {str(erro)[:200]!r}")
+    prod = ler_saida.separar(com(total=total))["producao"]
+    checar(prod.get("erro") and "manifesto" not in prod, f"ler_saida com o total {rotulo!r} deveria guardar o erro, sem manifesto: {str(prod)[:200]}")
+    checar(len(str(prod.get("erro", ""))) < 300 and "total" in str(prod.get("erro", "")),
+           f"ler_saida, total {rotulo!r}: o erro guardado deveria ser curto e falar do total: {str(prod.get('erro'))[:200]!r}")
+
+with tempfile.TemporaryDirectory() as tmp:
+    t = pathlib.Path(tmp)
+    lock_arq = t / "lock.json"
+    lock_arq.write_text(json.dumps(lock_com(ok), ensure_ascii=False, indent=1))
+    fid_py = str(RAIZ / "scripts/plugins/fidelidade.py")
+    ler_py = str(RAIZ / "scripts/plugins/ler_saida.py")
+
+    # c) um byte que não é UTF-8 na resposta: o `conferir` e o `extrair` saem 2 com mensagem, sem traceback
+    for comando in (["conferir", "--lock", str(lock_arq), "--resposta-bruta"], ["extrair"]):
+        r = subprocess.run([sys.executable, fid_py, *comando], input=RESPOSTA_BYTE_RUIM, capture_output=True)
+        sem_traceback(r, f"fidelidade.py {comando[0]} com byte não-UTF-8", (2,))
+        checar(r.stdout == b"", f"fidelidade.py {comando[0]} não pode imprimir manifesto de uma resposta ilegível: {r.stdout!r}")
+
+    # d) o mesmo byte no `ler_saida.py`: sai 1 com mensagem e guarda a saída bruta, nos dois locales do laço abaixo (UTF-8 e C)
+    for locale in ("en_US.UTF-8", "C"):
+        destino = t / f"inv-{locale}.json"
+        r = subprocess.run([sys.executable, ler_py, str(destino)], input=LEITURA_BYTE_RUIM, capture_output=True,
+                           env={**os.environ, "LC_ALL": locale, "LANG": locale})
+        sem_traceback(r, f"ler_saida.py [{locale}] com byte não-UTF-8", (1,))
+        checar(not destino.exists() and destino.with_name(destino.name + ".bruto.txt").exists(),
+               f"ler_saida.py [{locale}]: sem inventário gravado e com a saída bruta guardada: {sorted(p.name for p in t.iterdir())}")
+        checar(b"UTF-8" in r.stderr or b"utf-8" in r.stderr, f"ler_saida.py [{locale}]: a mensagem deveria dizer que a saída não é texto UTF-8: {r.stderr[-240:]!r}")
+
+# --------------------------------------------------------------------------- #
 # 12. o comando remoto da leitura de produção, executado de verdade (bash, find e sha256sum reais), com
 #     um `php` falso: prova as aspas, os marcadores, a contagem e que o resultado passa pelo ler_saida
 # --------------------------------------------------------------------------- #
@@ -486,11 +659,14 @@ esac
             saida[rel] = ("pasta", st.st_mtime_ns) if caminho.is_dir() else (st.st_size, st.st_mtime_ns, h(caminho.read_text(errors="ignore")))
         return saida
 
-    def comando_sonda():
+    def comando_sonda_de(docroot):
         r = subprocess.run(["bash", "-c", f'UONIX_ATUALIZAR_BIBLIOTECA=1 source "{ATUALIZAR}"; montar_comando_sonda'],
-                           capture_output=True, text=True, env=env)
+                           capture_output=True, text=True, env={**env, "LOCAWEB_DOCUMENT_ROOT": str(docroot)})
         checar(r.returncode == 0 and r.stdout.strip(), f"montar_comando_sonda deveria existir e imprimir o comando: {r.stderr[-200:]}")
         return r.stdout
+
+    def comando_sonda():
+        return comando_sonda_de(doc)
 
     cmd = comando_remoto()
     checar(fidelidade.EVAL_AMBIENTE in cmd, "o comando remoto deveria usar o mesmo EVAL_AMBIENTE do ensaio (a comparação precisa medir a mesma coisa)")
@@ -561,6 +737,54 @@ esac
                    f"sem wp-content deveria virar producao.erro, sem manifesto: {d.get('producao')}")
         except ler_saida.SaidaInvalida as erro:
             falhas.append(f"sem wp-content o inventário não podia ser derrubado: {erro}\n{r.stdout[-300:]}")
+
+        # Arquivo gerenciado que o usuário do SSH não consegue ler: o `sha256sum` reclama no stderr e o resto da
+        # lista sai igual. Com o stderr engolido (`2>/dev/null`) e o total contado só nas linhas lidas (NR), o
+        # manifesto saía "completo" sem aquele arquivo: de dentro, produção parecia não tê-lo (um falso "falta em
+        # produção" e, pior, a leitura "valia" mesmo sem ele). A reclamação entra na lista e a lista deixa de ser
+        # manifesto: a leitura é recusada e nomeia o arquivo. O arquivo é ilegível DE VERDADE (chmod 000), e não um
+        # `sha256sum` de mentira; root lê tudo, então ali o caso não se aplica e o teste diz que o pulou.
+        if os.geteuid() == 0:
+            print("SKIP: arquivo ilegível não se aplica a root (lê tudo); o caso fica para o CI e para o terminal", file=sys.stderr)
+        else:
+            # Nome comprido de propósito (o caminho passa de 80 caracteres): a mensagem tem de nomear o arquivo e dizer
+            # o motivo inteiros, e não cortar no meio do caminho.
+            nome_longo = "ilegivel-" + "x" * 60 + ".php"
+            casos = {
+                "arquivo": (f"wp-content/themes/kadence-child/snippets/{nome_longo}", nome_longo, False),
+                "pasta": ("wp-content/themes/kadence-child/pasta-ilegivel/dentro.php", "pasta-ilegivel", True),
+            }
+            for rotulo, (relativo, nomeado, trava_pasta) in casos.items():
+                doc_ileg = t / f"doc ilegivel {rotulo}"
+                shutil.copytree(doc, doc_ileg)
+                alvo = doc_ileg / relativo
+                alvo.parent.mkdir(parents=True, exist_ok=True)
+                alvo.write_text("<?php // ilegível")
+                trancado = alvo.parent if trava_pasta else alvo
+                trancado.chmod(0)
+                try:
+                    checar(not os.access(trancado, os.R_OK), f"[{rotulo}] o alvo do teste deveria estar ilegível para este usuário (chmod 000)")
+                    cmd_ileg = comando_remoto({"LOCAWEB_DOCUMENT_ROOT": str(doc_ileg)})
+                    env_ileg = {**env, "LOCAWEB_DOCUMENT_ROOT": str(doc_ileg)}
+                    for shell in ("sh", "bash"):
+                        r = subprocess.run([shell, "-c", cmd_ileg], capture_output=True, text=True, env=env_ileg)
+                        try:
+                            d = ler_saida.separar(r.stdout)
+                            prod = d.get("producao", {})
+                            checar([p["name"] for p in d["plugins"]] == ["bnfw"], f"[{rotulo}/{shell}] com leitura ilegível o inventário de plugins precisa continuar")
+                            checar("manifesto" not in prod and nomeado in prod.get("erro", "") and "denied" in prod.get("erro", "").lower(),
+                                   f"[{rotulo}/{shell}] deveria virar producao.erro, sem manifesto, nomeando o alvo e o motivo por inteiro: {prod}")
+                        except ler_saida.SaidaInvalida as erro:
+                            falhas.append(f"[{rotulo}/{shell}] leitura ilegível não podia derrubar o inventário: {erro}\n{r.stdout[-300:]}")
+                    # a sonda do aplicar-producao lê pelo mesmo texto: o código de produção não pode ser "conferido" sem o arquivo
+                    r = subprocess.run(["bash", "-c", comando_sonda_de(doc_ileg)], capture_output=True, text=True, env=env_ileg)
+                    try:
+                        lido = fidelidade.ler_manifesto(fidelidade.extrair_manifesto(r.stdout))
+                        falhas.append(f"[{rotulo}] a sonda deveria ser recusada, e leu {len(lido)} arquivos sem o ilegível")
+                    except fidelidade.FidelidadeInvalida as erro:
+                        checar(nomeado in str(erro) and "denied" in str(erro).lower(), f"[{rotulo}] a recusa da sonda deveria nomear o alvo e o motivo: {erro}")
+                finally:
+                    trancado.chmod(0o755 if trava_pasta else 0o644)
 
 # --------------------------------------------------------------------------- #
 # 13. aplicar-producao: a conferência vem DEPOIS da sonda e ANTES do backup; a sonda e a leitura são uma conexão só

@@ -3,7 +3,7 @@
 
 O ensaio só vale para o que produção de fato roda. Em 2026-11-25 o WooCommerce 11.3.1 só passou na
 jornada com o mu-plugin 34, que ainda estava só no master; nada na esteira comparava o código gerenciado,
-e quem percebeu fui eu, lendo o log. Aqui ficam as comparações que a esteira passa a fazer:
+e a diferença só apareceu na leitura manual do log. Aqui ficam as comparações que a esteira passa a fazer:
 
 - o código gerenciado (tema filho e mu-plugins `uonix-*`, sem `uonix-local`): o manifesto sha256 do que o
   contêiner do ensaio SERVE contra o de produção, com o MESMO escopo do `scripts/prepare-deploy-bundle.sh`.
@@ -35,6 +35,8 @@ VERSAO = re.compile(r"^[0-9][0-9A-Za-z.+_~-]*\Z")
 TEXTO_SEGURO = re.compile(r"^[ -~]{1,120}\Z")
 LIMITE_LISTA = 20
 LIMITE_RELATORIO = 5
+# O maior caminho do código gerenciado hoje tem 96 caracteres; 200 dá folga e ainda cabe numa linha do relatório.
+LIMITE_CAMINHO = 200
 
 # Os dois comandos abaixo rodam em produção (por SSH, em `atualizar.sh`) e no contêiner do ensaio. O texto
 # é o mesmo nos dois lados de propósito: a comparação só vale se ambos medem a mesma coisa. O
@@ -42,7 +44,11 @@ LIMITE_RELATORIO = 5
 #
 # A listagem: um sha256sum por lote de arquivos, ordenado, e o total impresso DEPOIS da última linha pelo
 # próprio awk. Conexão cortada no meio: o total não chega.
-LISTAGEM = ("find themes/kadence-child mu-plugins -type f -exec sha256sum {} + 2>/dev/null | LC_ALL=C sort -k2 | "
+# O stderr do `find` e do `sha256sum` entra na lista (`2>&1`), e não vai para o lixo: um arquivo ou uma pasta que o
+# usuário do SSH não consegue ler (`Permission denied`) só aparece ali, e o total do awk conta as linhas que
+# passaram por ele. Com `2>/dev/null` o manifesto saía "completo" SEM esse arquivo e a leitura valia. Com a
+# reclamação na lista, a linha não é de manifesto e `ler_manifesto` recusa a leitura inteira, nomeando o arquivo.
+LISTAGEM = ("find themes/kadence-child mu-plugins -type f -exec sha256sum {} + 2>&1 | LC_ALL=C sort -k2 | "
             "awk '{ print } END { print \"@@MANIFESTO_TOTAL\"; print NR }'")
 # No contêiner do ensaio o `wp-content` é fixo (a imagem do WordPress); o `local/compose.yml` monta ali o
 # tema filho e os mu-plugins do checkout, e o teste confere que as duas coisas continuam batendo.
@@ -57,6 +63,19 @@ class FidelidadeInvalida(ValueError):
     pass
 
 
+# Só dígitos ASCII e até nove: `str.isdigit()` aceita "²" e "①", que `int()` recusa com ValueError, e uma cadeia
+# de milhares de dígitos passa do limite de conversão do Python.
+TOTAL = re.compile(r"[0-9]{1,9}")
+
+
+def ler_total(texto: str | None) -> int:
+    """O total de arquivos que o servidor imprime DEPOIS da última linha do manifesto. Sem ele, ou com texto que não
+    é um número, a conexão foi cortada ou a saída não é de quem se esperava."""
+    if not TOTAL.fullmatch(texto or ""):
+        raise FidelidadeInvalida("o servidor não informou o total de arquivos do manifesto (conexão cortada?)")
+    return int(texto)
+
+
 def sanear(texto, limite: int = 200) -> str:
     """Texto que vem de fora (saída de produção, exceção do contêiner) e entra no lock selado e no
     relatório: uma linha só, sem caractere de controle ou de formatação, com tamanho limitado."""
@@ -66,9 +85,10 @@ def sanear(texto, limite: int = 200) -> str:
 
 def gerenciado(caminho: str) -> bool:
     """O que o deploy publica: `scripts/prepare-deploy-bundle.sh` leva o tema filho, o `uonix-core.php`
-    e cada pasta `uonix-*` de mu-plugins, menos `uonix-local`, e nunca `.DS_Store` nem `._*`."""
-    base = caminho.rsplit("/", 1)[-1]
-    if base == ".DS_Store" or base.startswith("._"):
+    e cada pasta `uonix-*` de mu-plugins, menos `uonix-local`, e nunca `.DS_Store` nem `._*`.
+    O `rsync --exclude` do bundle casa o NOME de cada componente do caminho: uma pasta `._x` ou `.DS_Store` sai
+    inteira, com tudo o que há dentro. Por isso o filtro olha todos os componentes, e não só o nome do arquivo."""
+    if any(parte == ".DS_Store" or parte.startswith("._") for parte in caminho.split("/")):
         return False
     if caminho.startswith("themes/kadence-child/"):
         return True
@@ -89,13 +109,18 @@ def ler_manifesto(texto: str) -> dict[str, str]:
             continue
         m = LINHA.match(bruta.rstrip("\r"))
         if not m:
-            raise FidelidadeInvalida(f"linha que não é de manifesto: {bruta[:80]!r}")
+            raise FidelidadeInvalida(f"linha que não é de manifesto: {sanear(bruta, 200)}")
         sha, caminho = m.groups()
         partes = caminho.split("/")
         if caminho.startswith("/") or ".." in partes or "." in partes or "" in partes:
             raise FidelidadeInvalida(f"caminho inseguro no manifesto: {caminho[:80]!r}")
         if not gerenciado(caminho):
             continue
+        # O nome vai cru para o lock selado, o relatório e o stderr: controle (ESC), formatação (U+202E inverte o
+        # texto, U+200B é invisível), espaço que não é o comum e tamanho absurdo não entram.
+        if len(caminho) > LIMITE_CAMINHO or not caminho.isprintable():
+            raise FidelidadeInvalida("nome de arquivo fora do padrão no manifesto (caractere de controle ou de formatação, "
+                                     f"ou mais de {LIMITE_CAMINHO} caracteres): {sanear(caminho, 80)}")
         if caminho in manifesto and manifesto[caminho] != sha:
             raise FidelidadeInvalida(f"caminho repetido com hashes diferentes: {caminho[:80]!r}")
         manifesto[caminho] = sha
@@ -123,8 +148,9 @@ def ler_ambiente(texto: str) -> dict[str, str]:
     """`{"php": ..., "wp_cli": ..., "db": ...}` lido de produção. Falta de campo ou texto estranho é recusado."""
     try:
         dados = json.loads(texto)
-    except (TypeError, ValueError) as erro:
-        raise FidelidadeInvalida(f"ambiente de produção ilegível: {erro}") from erro
+    except (TypeError, ValueError, RecursionError) as erro:
+        # RecursionError: um JSON aninhado fundo demais estoura a pilha do Python 3.9 a 3.12.
+        raise FidelidadeInvalida(f"ambiente de produção ilegível: {type(erro).__name__}: {str(erro)[:120]}") from erro
     if not isinstance(dados, dict):
         raise FidelidadeInvalida("ambiente de produção não é um objeto")
     saida: dict[str, str] = {}
@@ -148,8 +174,9 @@ def _serie(valor: str) -> tuple[str, ...]:
 
 
 def comparar_ambiente(ensaio: dict[str, str], producao: dict[str, str]) -> list[dict[str, str]]:
-    """Divergência é série diferente (8.4 x 8.5, WP-CLI 2.x x 3.x, MariaDB 10.6 x 10.11). Só o patch
-    (8.5.12 x 8.5.13) não conta: acontece toda semana e não mudou nada que se tenha medido."""
+    """Divergência é série diferente (8.4 x 8.5, WP-CLI 2.x x 3.x, MariaDB 10.6 x 10.11). Só o patch (8.5.12 x 8.5.13) não
+    conta: é a regra escolhida (a esteira compara a série), sem medição que a sustente nem que a desminta. Se um patch
+    passar a importar, a regra muda aqui e no teste."""
     divergencias = []
     for item in ("php", "wp_cli", "db"):
         a, b = ensaio.get(item, ""), producao.get(item, "")
@@ -214,11 +241,13 @@ def descrever(fid: dict) -> list[str]:
 
 
 def formato_invalido(fidelidade) -> str | None:
-    """Motivo para o `lock.py` recusar o lock por estar MALFORMADO, ou None. Lock anterior ao P0-2 (sem o
-    campo) é aceito. Divergência de código registrada no ensaio NÃO recusa o lock aqui: o deploy pendente
-    pode ter saído depois do ensaio, e quem decide é `conferir_producao`, lendo produção na hora de aplicar."""
+    """Motivo para o `lock.py` e o `conferir` recusarem o lock por estar MALFORMADO, ou None. Quem chama só chega
+    aqui com o campo PRESENTE: o lock anterior ao P0-2 é o que não tem o campo, e é aceito sem chamar esta função.
+    O campo presente e nulo não é lock antigo (o ensaio de hoje sempre grava um objeto) e é recusado.
+    Divergência de código registrada no ensaio NÃO recusa o lock aqui: o deploy pendente pode ter saído depois
+    do ensaio, e quem decide é `conferir_producao`, lendo produção na hora de aplicar."""
     if fidelidade is None:
-        return None
+        return "campo fidelidade do lock é nulo (o lock anterior ao P0-2 é o que não tem o campo)"
     if not isinstance(fidelidade, dict):
         return "campo fidelidade do lock malformado (não é um objeto)"
     if not isinstance(fidelidade.get("codigo_confere"), bool):
@@ -277,14 +306,24 @@ def extrair_manifesto(saida: str) -> str:
             total = linhas[n + 1].strip() if n + 1 < len(linhas) else ""
             break
         corpo.append(linhas[n])
-    if total is None or not total.isdigit():
-        raise FidelidadeInvalida("o servidor não informou o total de arquivos do manifesto (conexão cortada?)")
+    esperado = ler_total(total)
     util = [l for l in corpo if l.strip()]
-    if len(util) != int(total):
+    if len(util) != esperado:
         raise FidelidadeInvalida(f"manifesto incompleto: {len(util)} linhas lidas de {total}")
     if not util:
         raise FidelidadeInvalida("manifesto com zero linhas: o servidor não listou nenhum arquivo")
     return "\n".join(util)
+
+
+def ler_stdin_utf8() -> str:
+    """O stdin como texto UTF-8 estrito. O `sys.stdin.read()` troca o erro por um traceback (UnicodeDecodeError) ou, no
+    locale C, devolve caracteres de escape que quebram adiante; um nome de arquivo que não é texto não é o código
+    gerenciado que o ensaio exercitou, e a resposta é recusada com o motivo."""
+    bruto = sys.stdin.buffer.read()
+    try:
+        return bruto.decode("utf-8")
+    except UnicodeDecodeError as erro:
+        raise FidelidadeInvalida(f"a resposta de produção não é texto UTF-8 ({erro.reason}, no byte {erro.start})") from erro
 
 
 def main(argv: list[str]) -> int:
@@ -298,18 +337,31 @@ def main(argv: list[str]) -> int:
     a = p.parse_args(argv)
     if a.comando == "extrair":
         try:
-            print(extrair_manifesto(sys.stdin.read()))
+            print(extrair_manifesto(ler_stdin_utf8()))
         except FidelidadeInvalida as erro:
             print(f"Erro: {erro}", file=sys.stderr)
             return 2
         return 0
     try:
         lock = json.loads(a.lock.read_text())
-    except (OSError, ValueError) as erro:
-        print(f"Erro: lock ilegível: {erro}", file=sys.stderr)
+    except (OSError, ValueError, RecursionError) as erro:
+        print(f"Erro: lock ilegível: {type(erro).__name__}: {str(erro)[:120]}", file=sys.stderr)
         return 2
-    fid = lock.get("fidelidade") if isinstance(lock, dict) else None
-    entrada = sys.stdin.read()
+    if not isinstance(lock, dict):
+        print("Erro: lock malformado (não é um objeto)", file=sys.stderr)
+        return 2
+    fid = None  # lock anterior ao P0-2: sem o campo, não há o que comparar
+    if "fidelidade" in lock:
+        motivo = formato_invalido(lock["fidelidade"])
+        if motivo:
+            print(f"Erro: {motivo}", file=sys.stderr)
+            return 2
+        fid = lock["fidelidade"]
+    try:
+        entrada = ler_stdin_utf8()
+    except FidelidadeInvalida as erro:
+        print(f"não consegui ler o manifesto do código gerenciado de produção: {erro}", file=sys.stderr)
+        return 2
     if a.resposta_bruta and fid is not None:
         # Lock anterior ao P0-2 (sem o campo) não precisa do manifesto na resposta: nada a comparar.
         try:
