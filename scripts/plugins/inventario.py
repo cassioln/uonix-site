@@ -40,7 +40,10 @@ ORDEM = ["critica", "acoplada", "comum", "decisao_pendente", "propria", "nucleo"
 
 
 def maior(versao: str, tipo: str = "plugin") -> int | tuple[int, int] | None:
-    """Major da política: o primeiro número; no núcleo, a série x.y (7.1 -> 7.2) (#448)."""
+    """Major da política: o primeiro número; no núcleo, a série x.y (7.1 -> 7.2) (#448). Versão que não é texto (o WP-CLI
+    devolveu outra coisa) não tem major: é leitura incompleta, e o relatório segue sem a nota de MAJOR."""
+    if not isinstance(versao, str):
+        return None
     if tipo == "nucleo":
         m = re.match(r"\s*v?(\d+)(?:\.(\d+))?", versao or "")
         return (int(m.group(1)), int(m.group(2) or 0)) if m else None
@@ -126,7 +129,8 @@ def main(argv: list[str]) -> int:
     try:
         inventario = json.loads(args.entrada.read_text())
         politica = json.loads(args.politica.read_text())
-    except (OSError, ValueError) as erro:
+    except (OSError, ValueError, RecursionError) as erro:
+        # RecursionError: um JSON aninhado fundo demais estoura a pilha do Python 3.9 a 3.12 (medido); o 3.14 devolve o valor.
         print(f"ERRO: entrada ou política ilegível: {erro}")
         return 2
     try:

@@ -16,16 +16,22 @@ vale o mais recente, item a item.
 DERIVA é a versão atual ser diferente da linha de base. Quem prova é o inventário (WP-CLI por SSH);
 o que o site mostra ao público (`versao_publica.py`) só dá o alarme, com a janela SSH fechada.
 
-Código próprio (camada `propria`: o tema filho) nunca entra: a versão dele muda a cada deploy.
+Código próprio (camada `propria`: o tema filho) nunca entra: a política o define como "publicado pelo deploy, nunca por
+atualização", então a esteira não o aplica e não há linha de base para ele. A versão que ele declara nem serve de sinal: o
+`Version:` do style.css não mudou desde o primeiro commit (27 commits no tema), e os 42 inventários de produção guardados, de
+07/10 a 09/12, trazem todos `1.4.3.1768277389`. Quem prova que o tema publicado é o do repositório é o manifesto (P0-2).
 Item que a esteira nunca aplicou não tem linha de base e não pode derivar; `--aceitar-deriva` o adota."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import os
 import pathlib
 import re
+import stat
 import sys
 import tempfile
 
@@ -38,14 +44,20 @@ RAIZ = pathlib.Path(__file__).resolve().parents[2]
 POLITICA_PADRAO = RAIZ / "ops" / "plugins" / "politica.json"
 
 ACEITES = "deriva-aceita.json"
+# Arquivo de trava (flock) ao lado dos aceites: duas execuções de `aceitar` ao mesmo tempo não se atropelam.
+TRAVA = ".deriva-aceita.lock"
+# Um log ou um aceite com data à frente do relógio vale mais que qualquer aplicação seguinte e travaria a deriva num valor
+# que ninguém conferiu. Passando desta folga (relógios de máquinas diferentes, fuso mal informado), vira aviso e não vale.
+FOLGA_RELOGIO = dt.timedelta(minutes=10)
 LIMITE_LOG = 2_000_000
 IGNORADOS = {"must-use", "dropin"}
 # `\Z` e não `$`: o `$` casa antes de um `\n` no fim, e o nome e a versão vêm de produção (terceiro) e vão para um arquivo.
 SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
 SEM_BASE = "@sem-base"
 VERSAO = re.compile(r"^[0-9][0-9A-Za-z.+_-]*\Z")
-_LOG = re.compile(r"^aplicar-plugins-(\d{8}-\d{6})\.log$")
-_STATUS = re.compile(r"^@@STATUS=\d+$", re.M)
+_LOG = re.compile(r"^aplicar-plugins-([0-9]{8}-[0-9]{6})\.log\Z")
+# Igual ao `_STATUS_FINAL` do relatorio_email (a mesma marca do job): `[0-9]`, e o `$` com `re.M` é o fim da linha.
+_STATUS = re.compile(r"^@@STATUS=[0-9]+$", re.M)
 _FORMATO_HORA = "%Y-%m-%dT%H:%M:%SZ"
 # (chave no inventário, tipo no lock)
 TIPOS = (("plugins", "plugin"), ("temas", "tema"), ("nucleo", "nucleo"))
@@ -55,16 +67,49 @@ class DerivaInvalida(Exception):
     pass
 
 
-def _ler_aceites(saidas: pathlib.Path, avisos: list[str]) -> dict[str, dict]:
-    """As entradas válidas de deriva-aceita.json. O que não vale vira aviso e é ignorado: sem o aceite,
-    a deriva aparece de novo, ou seja, o erro é sempre para o lado de acusar."""
+def _ler_regular(arq: pathlib.Path, limite: int) -> tuple[bytes, str]:
+    """Lê `arq` só se for arquivo regular de até `limite` bytes: devolve (bytes, "") ou (b"", motivo). OSError de abrir ou ler propaga.
+
+    Abre sem bloquear e confere o tipo no descritor já aberto (`fstat`), não no nome: um FIFO com o nome do arquivo pendura o `open()`
+    comum até alguém escrever nele, e um `stat` seguido de `open` deixa uma troca entre as duas chamadas. O link é seguido, e o que
+    vale é o destino. O tamanho não vem do `fstat` (um arquivo que ainda cresce, ou um sistema de arquivos que informa tamanho 0, o
+    enganaria): a leitura para em `limite + 1` bytes, e passar disso é recusar. Um arquivo de 10 GB custa a leitura de `limite` bytes."""
+    try:
+        with open(arq, "rb", opener=lambda caminho, flags: os.open(caminho, flags | os.O_NONBLOCK)) as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return b"", "não é arquivo regular"
+            dados = f.read(limite + 1)
+    except IsADirectoryError:  # uma pasta com o nome do arquivo: o `open` recusa antes do `fstat`, e a mensagem é a mesma do FIFO
+        return b"", "não é arquivo regular"
+    if len(dados) > limite:
+        return b"", f"acima do limite de {limite} bytes"
+    return dados, ""
+
+
+def _ler_aceites(saidas: pathlib.Path, avisos: list[str], agora: dt.datetime, limite: int = LIMITE_LOG) -> dict[str, dict]:
+    """As entradas válidas de deriva-aceita.json. O que não vale vira aviso e é ignorado; `agora` (UTC, sem fuso) separa o aceite
+    com data à frente do relógio. Sem o aceite, um item que tem versão de uma aplicação volta a acusar a deriva; um item que só
+    tinha o aceite (a esteira nunca o aplicou) volta a ficar sem linha de base, e aí ele deixa de ser vigiado até ser adotado de
+    novo: por isso o aviso aparece no relatório e na saída do aceitar."""
     arq = saidas / ACEITES
-    if not arq.exists():
+    try:
+        # Sem `exists()` antes: numa pasta sem travessia ele levanta PermissionError no Python 3.9 a 3.12 e devolve False no 3.14 (medido),
+        # e o `False` esconde o erro. Abrir direto deu o mesmo resultado nas quatro versões medidas (3.9, 3.11, 3.12 e 3.14): não existe
+        # (sem aviso) ou não se leu (aviso).
+        bruto, motivo = _ler_regular(arq, limite)
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    except OSError as erro:
+        avisos.append(f"{ACEITES}: ilegível ({type(erro).__name__}: {sanear(erro.strerror or erro, 80)}); só valem as aplicações")
+        return {}
+    if motivo:
+        avisos.append(f"{ACEITES}: {motivo}; só valem as aplicações")
         return {}
     try:
-        dados = json.loads(arq.read_text())
-    except (OSError, ValueError) as erro:
-        avisos.append(f"{ACEITES}: ilegível ({erro}); só valem as aplicações")
+        dados = json.loads(bruto.decode("utf-8"))
+    except (ValueError, RecursionError) as erro:
+        # RecursionError: um JSON aninhado fundo demais estoura a pilha do Python 3.9 a 3.12.
+        avisos.append(f"{ACEITES}: ilegível ({type(erro).__name__}: {sanear(erro, 80)}); só valem as aplicações")
         return {}
     aceites = dados.get("aceites") if isinstance(dados, dict) else None
     if not isinstance(aceites, dict):
@@ -77,47 +122,107 @@ def _ler_aceites(saidas: pathlib.Path, avisos: list[str]) -> dict[str, dict]:
                 raise ValueError("entrada inválida")
             if not isinstance(entrada.get("versao"), str) or not VERSAO.match(entrada["versao"]):
                 raise ValueError("versão inválida")
-            dt.datetime.strptime(entrada["aceito_em"], _FORMATO_HORA)
+            quando = dt.datetime.strptime(entrada["aceito_em"], _FORMATO_HORA)
         except (ValueError, KeyError, TypeError):
             avisos.append(f"{ACEITES}: a entrada de {slug!r} é inválida e foi ignorada")
+            continue
+        if quando > agora + FOLGA_RELOGIO:
+            avisos.append(f"{ACEITES}: o aceite de {slug!r} tem data no futuro ({entrada['aceito_em']}) e foi ignorado")
             continue
         validos[slug] = entrada
     return validos
 
 
-def carregar_base(saidas: pathlib.Path, limite_log: int = LIMITE_LOG) -> dict:
-    """{"itens": {slug: {"versao", "origem", "quando"}}, "aplicacoes": N, "aceites": N, "avisos": [...]}."""
+def _listar_logs(saidas: pathlib.Path, avisos: list[str]) -> list[tuple[pathlib.Path, re.Match]]:
+    """Os `aplicar-plugins-<carimbo>.log` da pasta de saídas e de cada subpasta direta (o log fica ao lado do lock aplicado, que
+    normalmente está em `ensaio-<carimbo>/`, mas a esteira aceita qualquer caminho), cada um com o resultado de `_LOG.match`.
+
+    Uma pasta que não se lê (permissão, disco) não derruba a leitura nem passa em silêncio. O `glob` engoliu esse erro em todas as
+    versões medidas (3.9, 3.11, 3.12 e 3.14): a base saía vazia, e "nenhuma aplicação" parecia saúde. Já o `is_dir()` de uma subpasta, numa
+    pasta de saídas sem travessia, levanta PermissionError no 3.9 a 3.12 (traceback, saída 1, fora do contrato 0/10/2) e devolve False
+    no 3.14. Por isso a listagem é feita com `os.scandir`, que levantou nas quatro versões medidas. As pastas ilegíveis viram UM aviso, com
+    a contagem, os nomes e o primeiro erro: o que há dentro delas não conta, e o operador precisa saber. Pasta que não existe, ou que
+    não é pasta, não é erro: é "sem logs", que o relatório já diz."""
+    ilegiveis: list[tuple[str, OSError]] = []
+
+    def entradas(pasta: pathlib.Path, nome: str) -> list[os.DirEntry]:
+        try:
+            with os.scandir(pasta) as it:
+                return sorted(it, key=lambda e: e.name)
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        except OSError as erro:
+            ilegiveis.append((nome, erro))
+            return []
+
+    achados: list[tuple[pathlib.Path, re.Match]] = []
+    raiz = entradas(saidas, str(saidas))
+    listagens: list[list[os.DirEntry]] = [raiz]
+    for e in raiz:
+        try:
+            if e.is_dir():
+                listagens.append(entradas(pathlib.Path(e.path), e.name))
+        except OSError as erro:  # o tipo da entrada não se sabe (sem `d_type`, e o `stat` recusou): trata como pasta que não se leu
+            ilegiveis.append((e.name, erro))
+    for lista in listagens:
+        for e in lista:
+            m = _LOG.match(e.name)
+            if m:
+                achados.append((pathlib.Path(e.path), m))
+    if ilegiveis:
+        nomes = ", ".join(sanear(nome, 60) for nome, _ in ilegiveis[:5]) + (", …" if len(ilegiveis) > 5 else "")
+        primeiro = ilegiveis[0][1]
+        avisos.append(f"{len(ilegiveis)} pasta(s) ilegível(is), e o que há nela(s) não conta: {nomes} "
+                      f"({type(primeiro).__name__}: {sanear(primeiro.strerror or primeiro, 60)})")
+    return achados
+
+
+def carregar_base(saidas: pathlib.Path, limite_log: int = LIMITE_LOG, agora: dt.datetime | None = None) -> dict:
+    """{"itens": {slug: {"versao", "origem", "quando"}}, "aplicacoes": N, "aceites": N, "avisos": [...]}.
+    `agora` (UTC, sem fuso; o padrão é a hora de agora) separa o que tem data à frente do relógio, que não vale."""
     saidas = pathlib.Path(saidas)
+    if agora is None:
+        agora = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, microsecond=0)
     avisos: list[str] = []
     eventos: list[tuple[dt.datetime, int, str, str, str]] = []
     aplicacoes = 0
-    # O log fica ao lado do lock aplicado (`aplicar-plugins-<carimbo>.log`). O lock normalmente está em
-    # `ensaio-<carimbo>/`, mas a esteira aceita qualquer caminho: vale a pasta de saídas e cada subpasta direta.
-    pastas = [saidas] + sorted(p for p in saidas.glob("*") if p.is_dir()) if saidas.is_dir() else []
-    for pasta in pastas:
-        for arq in sorted(pasta.glob("aplicar-plugins-*.log")):
-            m = _LOG.match(arq.name)
-            if not m:
+    # A ordem é a da leitura (a pasta de saídas e depois cada subpasta, por nome): no empate de data entre dois logs, o último lido vence.
+    for arq, m in _listar_logs(saidas, avisos):
+        try:
+            quando = dt.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S")
+        except ValueError:
+            continue
+        if quando > agora + FOLGA_RELOGIO:
+            avisos.append(f"{arq.name}: o carimbo está no futuro e o log foi ignorado (relógio errado ou nome forjado?)")
+            continue
+        try:
+            # Só arquivo regular, até o limite (ver `_ler_regular`: um FIFO nomeado como log não pode pendurar a leitura).
+            bruto, motivo = _ler_regular(arq, limite_log)
+        except OSError as erro:
+            # `str(erro)` traz o caminho inteiro, e o nome das pastas de cima vem de quem montou a pasta de saídas: só o tipo e o texto do sistema.
+            avisos.append(f"{arq.name}: ilegível ({type(erro).__name__}: {sanear(erro.strerror or erro, 80)})")
+            continue
+        if motivo:
+            avisos.append(f"{arq.name}: {motivo}, ignorado")
+            continue
+        texto = bruto.decode("utf-8", errors="replace")
+        if not _STATUS.search(texto):
+            continue
+        aplicacoes += 1
+        descartados: list[str] = []
+        for slug, versao in relatorio_email.versoes_finais(texto).items():
+            if not versao:
                 continue
-            try:
-                quando = dt.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S")
-            except ValueError:
+            # O formato anterior ao #430 não tem versão validada pelo job: o texto da linha vem do log, que inclui a saída
+            # de hooks de terceiros (ESC, "Warning:"). Só o que parece versão vira linha de base.
+            if not SLUG.match(slug) or not VERSAO.match(versao):
+                descartados.append(sanear(slug, 40))
                 continue
-            try:
-                if arq.stat().st_size > limite_log:
-                    avisos.append(f"{arq.name}: acima do limite de {limite_log} bytes, ignorado")
-                    continue
-                texto = arq.read_text(errors="replace")
-            except OSError as erro:
-                avisos.append(f"{arq.name}: ilegível ({erro})")
-                continue
-            if not _STATUS.search(texto):
-                continue
-            aplicacoes += 1
-            for slug, versao in relatorio_email.versoes_finais(texto).items():
-                if versao:
-                    eventos.append((quando, 0, slug, versao, f"aplicação plugins-{m.group(1)}"))
-    aceites = _ler_aceites(saidas, avisos)
+            eventos.append((quando, 0, slug, versao, f"aplicação plugins-{m.group(1)}"))
+        if descartados:
+            avisos.append(f"{arq.name}: {len(descartados)} item(ns) descartado(s) por versão ou nome que não parece versão: "
+                          f"{', '.join(descartados[:5])}")
+    aceites = _ler_aceites(saidas, avisos, agora, limite_log)
     for slug, entrada in aceites.items():
         quando = dt.datetime.strptime(entrada["aceito_em"], _FORMATO_HORA)
         eventos.append((quando, 1, slug, entrada["versao"], f"aceite de {entrada['aceito_em'][:10]}"))
@@ -139,6 +244,12 @@ def validar_inventario(inventario) -> None:
         for item in itens:
             if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not isinstance(item.get("status", ""), str):
                 raise DerivaInvalida(f"inventário malformado: item de '{chave}' sem nome ou estado em texto")
+            # O relatório do `inventario.py` compara `update` com um conjunto, passa `update_version` a uma expressão regular e
+            # lê `auto_update`: com outro tipo, o Python levantava TypeError (traceback, saída 1). `update` pode ser verdadeiro
+            # (booleano) e `auto_update` pode ser lógico ou texto; `version` que não é texto segue sendo leitura incompleta.
+            if not isinstance(item.get("update", ""), (str, bool)) or not isinstance(item.get("update_version", ""), str) \
+                    or not isinstance(item.get("auto_update", ""), (str, bool)):
+                raise DerivaInvalida(f"inventário malformado: item de '{chave}' com update, update_version ou auto_update de tipo inesperado")
 
 
 def _versao_lida(item: dict) -> str:
@@ -172,6 +283,20 @@ def comparar_inventario(base: dict, inventario: dict, politica: dict) -> dict:
     return {"derivas": sorted(derivas, key=lambda d: d["slug"]), "sem_base": sorted(sem_base), "conferidos": conferidos}
 
 
+@contextlib.contextmanager
+def _trava_dos_aceites(saidas: pathlib.Path):
+    """flock exclusivo num arquivo ao lado dos aceites, do começo da leitura ao fim da gravação. Sem ele, duas execuções de
+    `aceitar` ao mesmo tempo leem o mesmo arquivo, cada uma soma o seu item, e a que grava por último apaga o da outra.
+    A trava é do kernel: se o processo morre, ela é solta junto, sem arquivo de trava velho para limpar."""
+    saidas.mkdir(parents=True, exist_ok=True)
+    fd = os.open(saidas / TRAVA, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # fechar o descritor solta a trava
+
+
 def _gravar_aceites(saidas: pathlib.Path, aceites: dict[str, dict]) -> None:
     saidas.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".deriva-aceita-", suffix=".tmp", dir=saidas)
@@ -188,9 +313,20 @@ def _gravar_aceites(saidas: pathlib.Path, aceites: dict[str, dict]) -> None:
 def aceitar(saidas: pathlib.Path, inventario: dict, politica: dict, slugs: list[str], agora: dt.datetime) -> list[str]:
     """Move a linha de base de cada item para a versão que o inventário de produção mostra agora.
 
-    Tudo ou nada: se um item não vale, nada é gravado. Devolve uma linha por item, para o relatório."""
+    Tudo ou nada: se um item não vale, nada é gravado. Devolve uma linha por item, para o relatório. Os avisos da leitura da
+    base e dos aceites (um deriva-aceita.json que não se leu e vai ser substituído, um log que não valeu) vêm no fim.
+
+    As recusas dependem só do pedido, do inventário e da política: saem ANTES da trava, e um pedido recusado não cria arquivo
+    nenhum (nem o da trava). A trava cobre da leitura da base até a gravação, que é o que não pode ser feito por dois ao mesmo tempo."""
     saidas = pathlib.Path(saidas)
     validar_inventario(inventario)
+    atuais, slugs, adotar_sem_base = _conferir_pedido(inventario, politica, slugs)
+    with _trava_dos_aceites(saidas):
+        return _aceitar_sob_trava(saidas, politica, atuais, slugs, adotar_sem_base, agora)
+
+
+def _conferir_pedido(inventario: dict, politica: dict, slugs: list[str]) -> tuple[dict[str, tuple[str, str, str]], list[str], bool]:
+    """Recusa, com mensagem, o pedido que não vale. Devolve (itens de produção por nome, itens pedidos sem o @sem-base, adotar?)."""
     atuais: dict[str, tuple[str, str, str]] = {}
     for chave, tipo in TIPOS:
         for item in inventario.get(chave, []):
@@ -207,12 +343,17 @@ def aceitar(saidas: pathlib.Path, inventario: dict, politica: dict, slugs: list[
             raise DerivaInvalida(f"{slug}: não está no inventário de produção (ou é must-use ou drop-in)")
         chave, _, versao = atuais[slug]
         if politica.get(chave, {}).get(slug, {}).get("camada") == "propria":
-            raise DerivaInvalida(f"{slug}: é código próprio (camada propria); a versão dele muda a cada deploy e não tem linha de base")
+            raise DerivaInvalida(f"{slug}: é código próprio (camada propria); o deploy o publica, a esteira não o aplica e ele não tem linha de base")
         if not VERSAO.match(versao or ""):
             raise DerivaInvalida(f"{slug}: a versão lida ({versao!r}) não parece uma versão")
-    base = carregar_base(saidas)
-    avisos: list[str] = []
-    gravados = _ler_aceites(saidas, avisos)
+    return atuais, slugs, adotar_sem_base
+
+
+def _aceitar_sob_trava(saidas: pathlib.Path, politica: dict, atuais: dict[str, tuple[str, str, str]], slugs: list[str],
+                       adotar_sem_base: bool, agora: dt.datetime) -> list[str]:
+    base = carregar_base(saidas, agora=agora)
+    # Os avisos da leitura dos aceites já estão em base["avisos"]: a base lê o mesmo arquivo, com o mesmo `agora`, sob esta trava.
+    gravados = _ler_aceites(saidas, [], agora)
     mensagens: list[str] = []
     mudou = False
     pulados: list[str] = []
@@ -248,6 +389,8 @@ def aceitar(saidas: pathlib.Path, inventario: dict, politica: dict, slugs: list[
             mensagens.append(f"{slug} ({tipo}): esperado {esperado['versao']} → aceito {versao}")
     if mudou:
         _gravar_aceites(saidas, gravados)
+        # O arquivo que não se leu é substituído por este: sem o aviso, o que ele tinha sumiria sem ninguém saber.
+        mensagens.extend(f"AVISO: {a}" for a in base["avisos"])
     return mensagens
 
 
@@ -333,8 +476,8 @@ def linhas_inventario(resultado: dict, base: dict) -> list[str]:
 def _ler_json(arquivo: pathlib.Path, o_que: str):
     try:
         return json.loads(arquivo.read_text())
-    except (OSError, ValueError) as erro:
-        raise DerivaInvalida(f"{o_que} ilegível ({arquivo}): {erro}") from erro
+    except (OSError, ValueError, RecursionError) as erro:
+        raise DerivaInvalida(f"{o_que} ilegível ({arquivo}): {type(erro).__name__}: {sanear(erro, 120)}") from erro
 
 
 def main(argv: list[str]) -> int:
@@ -369,7 +512,15 @@ def main(argv: list[str]) -> int:
         inventario = _ler_json(args.entrada, "inventário")
         slugs = [s.strip() for s in args.slugs.split(",") if s.strip()]
         agora = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, microsecond=0)
-        print("\n".join(aceitar(args.saidas, inventario, politica, slugs, agora)))
+        try:
+            linhas = aceitar(args.saidas, inventario, politica, slugs, agora)
+        except OSError as erro:
+            # A pasta de saídas não dá para usar (disco só leitura, dono errado, pasta-mãe sem permissão, caminho que é um arquivo): erro
+            # com mensagem e saída 2, e não traceback (saída 1, fora do contrato 0/10/2). A mensagem não diz "gravar": o erro pode ter
+            # vindo da trava ou da leitura da base, e o texto não afirma o que não foi verificado. A função `aceitar` continua
+            # propagando o OSError; a conversão é da linha de comando. O `print` fica fora do `try`: um pipe fechado não é falha da pasta.
+            raise DerivaInvalida(f"a pasta de saídas não pôde ser usada ({sanear(args.saidas, 120)}): {type(erro).__name__}: {sanear(erro, 160)}") from erro
+        print("\n".join(linhas))
         return 0
     except DerivaInvalida as erro:
         print(f"ERRO: {erro}")

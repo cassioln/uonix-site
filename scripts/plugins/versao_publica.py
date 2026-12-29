@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Versão que produção expõe ao público, sem SSH (P0-1).
 
-Serve de ALARME para a deriva, não de prova: a janela SSH da Locaweb fica fechada quase o tempo todo, e
-uma página pública responde sempre. Quem prova é o inventário (WP-CLI por SSH).
+Serve de ALARME para a deriva, não de prova: a janela SSH da Locaweb só abre por pedido e expira, e a página
+pública se lê sem ela. Quem prova é o inventário (WP-CLI por SSH).
 
 O que vale, medido em 2026-12-12 nas páginas `/` e `/cotacao/` de produção contra o WP-CLI no mesmo dia:
 o `?ver=` dos ativos de um punhado de plugins e do tema pai, e o `<meta generator>` do núcleo e do Site Kit.
@@ -22,6 +22,7 @@ abertura leva minutos num HTML de 1 MB feito de aberturas sem fechamento."""
 from __future__ import annotations
 
 import html as _html
+import http.client
 import re
 import urllib.error
 import urllib.parse
@@ -64,6 +65,13 @@ class LeituraPublicaFalhou(Exception):
     pass
 
 
+def sanear_endereco(texto, limite: int = 160) -> str:
+    """O endereço dado e a mensagem de uma exceção entram numa mensagem de uma linha: sem quebra de linha nem controle
+    (o `\n` de um endereço virava a segunda linha do erro), e com tamanho limitado."""
+    limpo = " ".join("".join(c if c.isprintable() else " " for c in str(texto)).split())
+    return limpo[:limite] + ("…" if len(limpo) > limite else "")
+
+
 GENERATORS = (
     (re.compile(rf"^WordPress ({_NUM})\Z"), "nucleo:wordpress"),
     (re.compile(rf"^Site Kit by Google ({_NUM})\Z"), "plugin:google-site-kit"),
@@ -89,7 +97,12 @@ def _tags(html: str):
 
 def _ativo(valor: str) -> tuple[str, str, str] | None:
     """(pasta, slug, ver bruto) da URL de um ativo, ou None quando a URL não é de um ativo com `?ver=`."""
-    url = _html.unescape(valor)
+    try:
+        url = _html.unescape(valor)
+    except ValueError:
+        # Referência numérica de milhares de dígitos (`&#9999...`): o `int()` do Python recusa. O valor é do site, e uma
+        # URL que não se lê não é sinal: sem ela, a leitura segue nos outros ativos.
+        return None
     fim = _FIM_DA_URL.search(url)
     if fim:
         url = url[:fim.start()]
@@ -129,7 +142,8 @@ def versoes_publicas(paginas: list[str]) -> dict:
                 if not _META_GENERATOR.search(tag):
                     continue
                 conteudo = _META_CONTEUDO.search(tag)
-                texto = ((conteudo.group(1) or conteudo.group(2)) if conteudo else "").strip()
+                # `content=""` (aspas duplas vazias) deixa o grupo 1 vazio e o 2 sem valor: os dois são "sem texto".
+                texto = ((conteudo.group(1) or conteudo.group(2) or "") if conteudo else "").strip()
                 for padrao, chave in GENERATORS:
                     m = padrao.match(texto)
                     if m:
@@ -152,12 +166,17 @@ def versoes_publicas(paginas: list[str]) -> dict:
 
 class _SoHttp(urllib.request.HTTPRedirectHandler):
     """O urllib segue redirecionamento para `ftp://`, e o servidor (ou quem estiver no meio de um `http://`) escolhe
-    o destino: a busca só vai para http e https, e recusa o resto sem abrir conexão."""
+    o destino: a busca só vai para http e https, e recusa o resto sem abrir conexão. Também não rebaixa: quem começou em
+    https não termina em http (uma página lida sem proteção no meio da cadeia poderia ser trocada por uma "verde"). O
+    caminho contrário, de http para https, é o que o site faz."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # urlsplit já devolve o esquema em minúsculas (`FTP://` chega como `ftp`).
-        if urllib.parse.urlsplit(newurl).scheme not in ("http", "https"):
+        destino = urllib.parse.urlsplit(newurl).scheme
+        if destino not in ("http", "https"):
             raise urllib.error.HTTPError(newurl, code, f"redirecionamento para fora de http e https: {newurl}", headers, fp)
+        if destino == "http" and urllib.parse.urlsplit(req.full_url).scheme == "https":
+            raise urllib.error.HTTPError(newurl, code, f"redirecionamento de https para http: {newurl}", headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -166,19 +185,36 @@ _ABRIDOR = urllib.request.build_opener(_SoHttp)
 
 def buscar(base: str = SITE_PADRAO, caminhos: tuple[str, ...] = PAGINAS, timeout: float = 30.0,
            limite: int = LIMITE_BYTES) -> list[str]:
-    """O HTML de cada página, por GET anônimo. Qualquer falha levanta LeituraPublicaFalhou: uma página que
-    faltou pode ser justamente a que mostrava a versão nova, então não há leitura parcial."""
-    if not re.match(r"^https?://[^/\s]+/?$", base or "", re.I):
-        raise LeituraPublicaFalhou(f"endereço inválido (só http e https, sem caminho): {base!r}")
+    """O HTML de cada página, por GET anônimo. Qualquer falha de conexão, de status, de protocolo ou de tamanho levanta
+    LeituraPublicaFalhou: uma página que faltou pode ser justamente a que mostrava a versão nova, então com uma página
+    a menos não há comparação. O corte só é detectável quando o servidor prometeu o tamanho (Content-Length ou chunked):
+    uma resposta sem tamanho, que termina quando a conexão fecha, cortada no meio, é indistinguível de uma completa. É
+    mais um motivo para o resultado ser alarme e não prova.
+
+    `timeout` vale por operação de socket (a conexão e cada leitura), não é prazo total: um servidor que entrega um byte
+    de cada vez, sempre antes do timeout, estende a leitura enquanto durar (medido: 15 s e contando com timeout=1)."""
+    # `\Z` e não `$`: o `$` aceitaria um `\n` no fim do endereço, que o http.client recusa já com a conexão aberta.
+    if not re.match(r"^https?://[^/\s]+/?\Z", base or "", re.I):
+        raise LeituraPublicaFalhou(f"endereço inválido (só http e https, sem caminho): {sanear_endereco(base)}")
     paginas = []
     for caminho in caminhos:
         url = base.rstrip("/") + caminho
-        req = urllib.request.Request(url, headers={"User-Agent": "uonix-deriva/1.0", "Accept-Encoding": "identity"})
         try:
+            # A requisição é montada aqui dentro: `http://[::1` passa no regex do endereço e o `Request` o recusa com ValueError.
+            req = urllib.request.Request(url, headers={"User-Agent": "uonix-deriva/1.0", "Accept-Encoding": "identity"})
             with _ABRIDOR.open(req, timeout=timeout) as r:
                 corpo = r.read(limite + 1)
-        except (urllib.error.URLError, OSError, ValueError) as erro:
-            raise LeituraPublicaFalhou(f"não consegui ler {url}: {erro}") from erro
+                # O `read()` do http.client devolve o que veio, sem erro, quando a conexão fecha antes do `Content-Length`: uma
+                # página cortada seria lida como completa, e a versão que estava no pedaço que faltou nunca seria vista.
+                # `r.length` é o que o servidor prometeu e ainda não entregou; só zera quando a página veio inteira.
+                if len(corpo) <= limite and getattr(r, "length", 0):
+                    raise LeituraPublicaFalhou(f"{url} chegou cortada: faltaram {r.length} bytes do que o servidor prometeu")
+        except (http.client.HTTPException, OSError, ValueError) as erro:
+            # OSError cobre URLError e HTTPError (subclasses) e os erros de rede e de tempo. HTTPException (IncompleteRead de um
+            # chunked cortado, BadStatusLine de uma resposta que não é HTTP, InvalidURL de uma porta que não é número) não é
+            # OSError: sem ela aqui, a falha sairia como traceback e exit 1. ValueError cobre o endereço que o `Request` recusa
+            # (`http://[::1`) e o nome que não se codifica (`exemplo..invalido`, UnicodeError).
+            raise LeituraPublicaFalhou(f"não consegui ler {url}: {sanear_endereco(erro)}") from erro
         if len(corpo) > limite:
             raise LeituraPublicaFalhou(f"{url} passa do limite de {limite} bytes")
         paginas.append(corpo.decode("utf-8", errors="replace"))

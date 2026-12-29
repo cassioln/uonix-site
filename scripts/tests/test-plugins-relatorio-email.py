@@ -108,6 +108,10 @@ checar(rel.versoes_finais("== versões finais\n@@VERSAO a 1.0\nlog @@STATUS=0 so
        "@@STATUS só conta sozinho na linha")
 checar(rel.versoes_finais("@@VERSAO a 1.0\n@@STATUS=0\n") == {}, "@@VERSAO sem o cabeçalho do bloco final não é do job")
 checar(rel.versoes_finais("== versões finais\n@@VERSAO a 1.0\n@@VERSAO a 9.9\n@@STATUS=0\n") == {}, "slug repetido invalida a leitura")
+# `\d` casa dígito de qualquer escrita (٠ é 0): um `@@STATUS=٠` não é o código de saída que o job imprime (ASCII), e um log com
+# ele não terminou. Controle positivo logo abaixo: o mesmo log com `@@STATUS=0` vale.
+checar(rel.versoes_finais("== versões finais\n@@VERSAO a 1.0\n@@STATUS=٠\n") == {}, "@@STATUS com dígito que não é ASCII não confirma nada")
+checar(rel.versoes_finais("== versões finais\n@@VERSAO a 1.0\n@@STATUS=0\n") == {"a": "1.0"}, "controle: o mesmo log com @@STATUS=0 é lido")
 checar(rel.versoes_finais("== versões finais\n@@VERSAO a 1.0\n== versões finais\n@@VERSAO a 2.0\n@@STATUS=0\n") == {"a": "2.0"},
        "vale o último bloco")
 # lock: sem sha256 não é o que foi aplicado; JSON que não é objeto não derruba o relatório

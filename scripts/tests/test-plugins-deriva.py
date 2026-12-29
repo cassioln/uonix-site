@@ -18,13 +18,14 @@ import http.server
 import json
 import os
 import pathlib
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-RAIZ = pathlib.Path(__file__).resolve().parents[2]
+RAIZ =pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(RAIZ / "scripts" / "plugins"))
 FIX = RAIZ / "scripts" / "tests" / "fixtures" / "versao-publica"
 falhas: list[str] = []
@@ -392,6 +393,161 @@ for esquema in ("file:///etc/hosts", "ftp://127.0.0.1/", "javascript:alert(1)", 
     except versao_publica.LeituraPublicaFalhou:
         pass
 
+
+# Redirecionamento de https para http: a página passaria a ser lida numa conexão sem proteção no meio da cadeia, e quem estiver no
+# caminho serviria uma página "verde" que cala o alarme. O de http para https é o que o site real faz (medido em 13/12:
+# `http://uonix.com.br/` responde 301 para `https://uonix.com.br/`; o `https://` responde 200 sem Location). A decisão é de uma
+# função só, e o teste a chama direto, com URLs absolutas (o urllib já resolve o `Location` relativo antes de chegar nela).
+import urllib.error as _uerr  # noqa: E402
+import urllib.request as _ureq  # noqa: E402
+
+_so_http = versao_publica._SoHttp()
+
+
+def _redirecionar(de: str, para: str):
+    return _so_http.redirect_request(_ureq.Request(de), None, 301, "Moved Permanently", {}, para)
+
+
+for de_, para_ in (("http://x.test/", "https://x.test/"), ("https://x.test/", "https://y.test/"), ("http://x.test/", "http://y.test/"),
+                   ("HTTP://x.test/", "HTTPS://x.test/")):
+    try:
+        checar(_redirecionar(de_, para_).full_url == para_, f"controle: {de_} -> {para_} segue para o destino")
+    except Exception as erro_:  # noqa: BLE001
+        falhas.append(f"redirecionamento {de_} -> {para_} deveria ser seguido, e levantou {type(erro_).__name__}: {erro_}")
+for de_, para_ in (("https://x.test/", "http://x.test/"), ("https://x.test/", "HTTP://y.test/"), ("HTTPS://x.test/", "http://x.test/")):
+    try:
+        _redirecionar(de_, para_)
+        falhas.append(f"redirecionamento {de_} -> {para_} (de https para http) deveria ser recusado")
+    except _uerr.HTTPError as erro_:
+        checar("de https para http" in str(erro_), f"a recusa do rebaixamento diz o motivo: {erro_}")
+
+
+class ServidorBruto:
+    """Servidor de socket que responde BYTES prontos (o `http.server` sempre manda o `Content-Length` certo e nunca
+    corta a resposta nem manda lixo). `respostas` é uma lista de bytes, uma por conexão; depois dela, a última se repete."""
+
+    def __init__(self, respostas: list[bytes]):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.sock.settimeout(0.2)
+        self.respostas, self.parar, self.n = respostas, threading.Event(), 0
+        self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}"
+
+    def servir(self) -> None:
+        while not self.parar.is_set():
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                continue
+            with c:
+                c.settimeout(2)
+                try:
+                    c.recv(65536)
+                    c.sendall(self.respostas[min(self.n, len(self.respostas) - 1)])
+                except OSError:
+                    pass
+                self.n += 1
+
+    def __enter__(self):
+        threading.Thread(target=self.servir, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self.parar.set()
+        self.sock.close()
+
+
+def http_(corpo: bytes, content_length: int | None = None, extra: bytes = b"") -> bytes:
+    n = len(corpo) if content_length is None else content_length
+    return b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " + str(n).encode() + b"\r\n" + extra + b"Connection: close\r\n\r\n" + corpo
+
+
+PAGINA_CERTA = b'<meta name="generator" content="WordPress 7.1.5">'
+# L1: a página chega CORTADA (Content-Length maior que o corpo). O `read()` do http.client devolve o que veio sem erro,
+# e uma página cortada lida como completa dá "conferem" (saída 0) quando a página inteira daria alarme.
+# L3: tudo o que o http.client levanta fora do OSError (chunked cortado, resposta que não é HTTP, porta que não é número)
+# também é "a leitura falhou", e nunca um traceback.
+for rotulo, bruto in (
+    ("página cortada (Content-Length maior que o corpo)", http_(PAGINA_CERTA, content_length=len(PAGINA_CERTA) + 5000)),
+    ("chunked cortado no meio de um bloco", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\n0123456789abcdef\r\n"),
+    ("chunked sem o bloco final", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n"),
+    ("lixo no lugar da resposta HTTP", b"ISSO NAO E HTTP\r\n\r\n"),
+    ("status que não é número", b"HTTP/1.1 abc OK\r\nContent-Length: 0\r\n\r\n"),
+    ("conexão fechada sem resposta", b""),
+):
+    with ServidorBruto([bruto]) as srv:
+        try:
+            lidas = versao_publica.buscar(srv.url, caminhos=("/",), timeout=3)
+            falhas.append(f"{rotulo}: deveria levantar LeituraPublicaFalhou e leu {[len(x) for x in lidas]} bytes como se estivesse completa")
+        except versao_publica.LeituraPublicaFalhou:
+            pass
+        except Exception as erro:  # noqa: BLE001
+            falhas.append(f"{rotulo}: deveria levantar LeituraPublicaFalhou, e levantou {type(erro).__name__}: {str(erro)[:80]}")
+with ServidorBruto([http_(PAGINA_CERTA)]) as srv:
+    checar(versao_publica.buscar(srv.url, caminhos=("/",), timeout=3) == [PAGINA_CERTA.decode()], "controle: a página completa continua sendo lida")
+# o corte também vale pela CLI: a saída é 2 (a comparação não aconteceu), e nunca 0 "conferem"
+with ServidorBruto([http_(PAGINA_CERTA, content_length=len(PAGINA_CERTA) + 5000)]) as srv, tempfile.TemporaryDirectory() as tmp_c:
+    r = subprocess.run([sys.executable, str(RAIZ / "scripts/plugins/deriva.py"), "publico", "--saidas", tmp_c, "--site", srv.url, "--timeout", "3"],
+                       capture_output=True, text=True)
+    checar(r.returncode == 2 and "Traceback" not in r.stderr, f"deriva.py publico com página cortada deveria sair 2 sem traceback (saiu {r.returncode}): {r.stdout[-120:]} {r.stderr[-120:]}")
+# endereço com porta que não é número, e com `\n` no fim (o `$` do regex do endereço o aceitaria). `http://[::1` e `http://[` passam
+# no regex e o `urllib.request.Request` os recusa com ValueError ("Invalid IPv6 URL"), que escapava porque a requisição era
+# montada fora do `try`; `http://exemplo..invalido` falha na codificação do nome (UnicodeError, que é ValueError), sem consultar DNS.
+for endereco in ("http://127.0.0.1:abc", "http://127.0.0.1:1\n", "http://127.0.0.1:1\r\n", "http://[::1", "http://[", "http://exemplo..invalido"):
+    try:
+        versao_publica.buscar(endereco, caminhos=("/",), timeout=2)
+        falhas.append(f"endereço {endereco!r}: deveria levantar LeituraPublicaFalhou")
+    except versao_publica.LeituraPublicaFalhou as erro:
+        if endereco.endswith(("\n", "\r\n")):
+            checar("inválido" in str(erro), f"endereço {endereco!r}: a recusa deveria ser a do endereço inválido, antes de abrir conexão: {erro}")
+    except Exception as erro:  # noqa: BLE001
+        falhas.append(f"endereço {endereco!r}: deveria levantar LeituraPublicaFalhou, e levantou {type(erro).__name__}: {str(erro)[:80]}")
+
+# A mensagem de erro vai para o terminal e para o relatório: UMA linha, sem controle e curta, qualquer que seja o endereço ou a
+# resposta. O `Location` de um redirecionamento vem do site (dado não confiável) e entra na mensagem do HTTPError.
+LOCATION_HOSTIL = "ftp://x.test/\x1b[31m" + "a" * 400
+resposta_hostil = ("HTTP/1.1 302 Found\r\nLocation: " + LOCATION_HOSTIL + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").encode()
+with ServidorBruto([resposta_hostil]) as srv:
+    try:
+        versao_publica.buscar(srv.url, caminhos=("/",), timeout=3)
+        falhas.append("redirecionamento para ftp:// deveria levantar LeituraPublicaFalhou")
+    except versao_publica.LeituraPublicaFalhou as erro:
+        msg = str(erro)
+        checar("ftp://x.test/" in msg, f"a mensagem deveria ser a do redirecionamento recusado: {msg[:120]!r}")
+        checar(msg.isprintable() and len(msg) < 260, f"mensagem do erro de leitura: uma linha, sem controle e curta ({len(msg)} caracteres): {msg[:120]!r}")
+for endereco in ("http://127.0.0.1:1\n", "http://x\x1b[31m" + "a" * 500 + " ", "x" * 5000):
+    try:
+        versao_publica.buscar(endereco, caminhos=("/",), timeout=2)
+        falhas.append(f"endereço {endereco[:20]!r}: deveria levantar LeituraPublicaFalhou")
+    except versao_publica.LeituraPublicaFalhou as erro:
+        msg = str(erro)
+        checar("inválido" in msg and msg.isprintable() and len(msg) < 260, f"endereço inválido: uma linha, sem controle e curta ({len(msg)} caracteres): {msg[:100]!r}")
+
+# L2 e L4: o texto do site é dado não confiável, e o leitor de HTML nunca levanta exceção
+for rotulo, pagina, esperado in (
+    ('<meta generator content="">', '<meta name="generator" content="">', {}),
+    ("<meta generator content=''>", "<meta name='generator' content=''>", {}),
+    ("<meta generator sem content", '<meta name="generator">', {}),
+    ("referência numérica de 5000 dígitos", '<link href="/wp-content/plugins/megamenu/a.css?ver=&#' + "9" * 5000 + ';">', {}),
+    ("referência hexadecimal de 5000 dígitos", '<link href="/wp-content/plugins/megamenu/a.css?ver=&#x' + "f" * 5000 + ';">', {}),
+    ("referência fora do Unicode", '<link href="/wp-content/plugins/megamenu/a.css?ver=&#99999999;">', {}),
+):
+    try:
+        lida = versao_publica.versoes_publicas([pagina])
+        checar(lida == {"versoes": esperado, "ambiguos": {}}, f"{rotulo}: sem sinal e sem erro, e leu {lida}")
+    except Exception as erro:  # noqa: BLE001
+        falhas.append(f"{rotulo}: o leitor não pode levantar exceção, e levantou {type(erro).__name__}: {str(erro)[:80]}")
+# uma referência ruim não leva junto o resto da página: o ativo seguinte continua sendo lido
+junto = ('<link href="/wp-content/plugins/megamenu/a.css?ver=&#' + "9" * 5000 + ';">'
+         '<link href="/wp-content/plugins/fluentform/b.css?ver=6.2.18">')
+try:
+    lida_junto = versao_publica.versoes_publicas([junto])["versoes"]
+    checar(lida_junto == {"plugin:fluentform": "6.2.18"},
+           f"um ativo com referência numérica absurda não pode derrubar a leitura dos outros: {lida_junto}")
+except Exception as erro:  # noqa: BLE001
+    falhas.append(f"um ativo com referência numérica absurda derrubou a leitura da página inteira: {type(erro).__name__}: {str(erro)[:80]}")
+
 # --------------------------------------------------------------------------- #
 # 5. A lista de confiáveis só tem nomes que existem na política (nome morto sai de lá)
 # --------------------------------------------------------------------------- #
@@ -534,11 +690,12 @@ with tempfile.TemporaryDirectory() as tmp:
                 i["version"] = nova
         achou = [(d["slug"], d["atual"]) for d in deriva.comparar_inventario(base, div, POLITICA)["derivas"]]
         checar((nome, nova) in achou, f"divergência injetada em {nome} deveria aparecer: {achou}")
-    # código próprio (camada propria) nunca é deriva: a versão do kadence-child muda a cada deploy
+    # código próprio (camada propria) nunca é deriva: o deploy o publica e a esteira não o aplica. Mesmo com uma linha de base
+    # forjada à mão e diferente da versão de produção, a camada o tira da comparação.
     com_base_propria = deriva.carregar_base(S)
     com_base_propria["itens"]["kadence-child"] = {"versao": "1.0", "origem": "teste", "quando": AGORA}
     checar(all(d["slug"] != "kadence-child" for d in deriva.comparar_inventario(com_base_propria, INV_PROD, POLITICA)["derivas"]),
-           "o tema filho é código próprio: a versão dele muda a cada deploy e não é deriva")
+           "o tema filho é código próprio (camada propria): fica fora da comparação, mesmo com uma linha de base diferente")
     # must-use e drop-in são ignorados, como no inventário
     mu = json.loads(json.dumps(INV_PROD))
     mu["plugins"][4]["version"] = "9.9"      # uonix-core, must-use
@@ -578,7 +735,9 @@ with tempfile.TemporaryDirectory() as tmp:
     checar("pods" not in deriva.comparar_inventario(deriva.carregar_base(S), INV_PROD, POLITICA)["sem_base"], "item adotado deixa de estar sem linha de base")
     # uma aplicação posterior ao aceite define a nova base (a mais recente vence)
     gravar(S, "20261215-000000", "20261215-020000", log_novo({"woocommerce": "11.3.4"}))
-    b2 = deriva.carregar_base(S)
+    # `agora` fixo e posterior ao carimbo do log: sem ele valeria o relógio de quem roda o teste, e um log de "dezembro" ficaria
+    # no futuro quando o teste rodasse antes de 15/12 (e seria ignorado de propósito: ver o bloco L8).
+    b2 = deriva.carregar_base(S, agora=dt.datetime(2026, 12, 20, 0, 0, 0))
     checar(b2["itens"]["woocommerce"]["versao"] == "11.3.4" and b2["itens"]["woocommerce"]["origem"] == "aplicação plugins-20261215-020000",
            f"aplicação mais nova que o aceite vence: {b2['itens']['woocommerce']}")
     # e o contrário: aceite mais novo que a aplicação vence (já visto acima com 12/12 contra 26/11)
@@ -622,7 +781,8 @@ with tempfile.TemporaryDirectory() as tmp:
         falhas.append("versão que não parece versão não pode ser aceita")
     except deriva.DerivaInvalida:
         pass
-    # arquivo de aceites ilegível: a base cai para os logs (acusa mais, nunca menos) e avisa
+    # arquivo de aceites ilegível: a base cai para as aplicações dos logs e avisa. Quem tinha só o aceite (a esteira nunca o
+    # aplicou) volta a ficar sem linha de base e deixa de ser vigiado até ser adotado de novo: por isso o aviso é obrigatório.
     VALIDO = {"versao": "11.3.2", "aceito_em": "2026-12-12T21:00:00Z"}
     for conteudo in ("{ isto não é json", json.dumps({"aceites": [1, 2]}), json.dumps({"aceites": {"woocommerce": {"versao": "x; y"}}}),
                      json.dumps({"aceites": {"woocommerce": {**VALIDO, "versao": "x; y"}}}),          # só a versão é inválida
@@ -635,9 +795,12 @@ with tempfile.TemporaryDirectory() as tmp:
         checar(b["itens"]["woocommerce"]["versao"] == esperado_woo and "Mixed Case" not in b["itens"] and any("deriva-aceita.json" in a for a in b["avisos"]),
                f"aceites ilegíveis ({conteudo[:30]!r}) deveriam ser ignorados com aviso: {b['itens'].get('woocommerce')} {b['avisos']}")
     arq.unlink()
-    # gravação atômica: nunca fica arquivo temporário para trás
+    # gravação atômica: nunca fica arquivo temporário para trás. O arquivo da trava (flock) é permanente por desenho: é o que o
+    # kernel usa para fazer uma execução esperar a outra, e apagá-lo no fim abriria uma corrida entre quem espera e quem cria.
     deriva.aceitar(S, INV_PROD, POLITICA, ["woocommerce"], AGORA)
-    checar(sorted(p.name for p in S.iterdir() if "deriva" in p.name) == ["deriva-aceita.json"], f"sobrou arquivo temporário: {estado()}")
+    checar(sorted(p.name for p in S.iterdir() if "deriva" in p.name) == [deriva.TRAVA, "deriva-aceita.json"],
+           f"depois de gravar só ficam os aceites e o arquivo da trava, nenhum temporário: {estado()}")
+    checar(not any(n.endswith(".tmp") for n in estado()), f"sobrou arquivo temporário: {estado()}")
 
 # --- o log de aplicação fica ao lado do lock aplicado, e o lock pode estar copiado fora de ensaio-*: vale na pasta de
 #     saídas e em cada subpasta direta dela, e só aí ---
@@ -773,14 +936,50 @@ ESTRUTURAIS = {
     "temas que não é lista": {"plugins": [], "temas": "kadence"},
     "inventário que não é objeto": ["pods"],
 }
+# O relatório do `inventario.py` também lê `update`, `update_version` e `auto_update`: com tipo errado ele levantava TypeError
+# (traceback, saída 1) ao comparar `update` com um conjunto ou ao passar um número a uma expressão regular. O validador recusa
+# esses campos quando existem e não são texto, e o inventário sai 2 com mensagem, sem traceback e sem "nenhuma deriva".
+ESTRUTURAIS.update({
+    "update em lista": {"plugins": [{"name": "pods", "status": "active", "version": "1.0", "update": ["available"]}]},
+    "update em objeto": {"plugins": [{"name": "pods", "status": "active", "version": "1.0", "update": {"a": 1}}]},
+    "update numérico": {"plugins": [{"name": "pods", "status": "active", "version": "1.0", "update": 1}]},
+    "update_version numérico": {"plugins": [{"name": "pods", "status": "active", "version": "1.0", "update": "available", "update_version": 2}]},
+    "update_version em lista": {"plugins": [{"name": "pods", "status": "active", "version": "1.0", "update_version": ["2.0"]}]},
+    "auto_update em lista": {"plugins": [{"name": "pods", "status": "active", "version": "1.0", "auto_update": ["on"]}]},
+    "auto_update em objeto": {"plugins": [{"name": "pods", "status": "active", "version": "1.0", "auto_update": {"on": True}}]},
+    "tema com update em lista": {"plugins": [], "temas": [{"name": "kadence", "status": "parent", "version": "1.6.0.1", "update": ["x"]}]},
+    "núcleo com update em lista": {"plugins": [], "nucleo": [{"name": "wordpress", "status": "active", "version": "7.1.5", "update": ["x"]}]},
+})
 DE_VERSAO = {
     "versão numérica": {"plugins": [{"name": "pods", "status": "active", "version": 3}]},
     "versão nula": {"plugins": [{"name": "pods", "status": "active", "version": None}]},
     "versão lista": {"plugins": [{"name": "pods", "status": "active", "version": ["3"]}]},
 }
+# `version` que não é texto, com atualização disponível: é leitura incompleta (como já é sem a atualização) e não derruba o relatório,
+# que comparava o major dessa versão e levantava TypeError. Já os campos que o relatório interpreta (`update`, `update_version`,
+# `auto_update`) com tipo errado são formato que não se entendeu: o inventário é recusado, como os demais.
+DE_VERSAO_COM_UPDATE = {
+    "versão numérica com update": {"plugins": [{"name": "pods", "status": "active", "version": 3, "update": "available", "update_version": "4.0"}]},
+    "versão nula com update": {"plugins": [{"name": "pods", "status": "active", "version": None, "update": "available", "update_version": "4.0"}]},
+}
+# Controle positivo, com a forma que o WP-CLI de produção de fato devolve. Medido em 1470 itens dos inventários guardados
+# (07/10 a 12/12): `update` é texto ("none", "available") ou booleano falso (76 itens) e `auto_update` é texto ("off"). O
+# validador não pode recusar o que é real, nem o booleano verdadeiro que o mesmo campo aceitaria.
+LEGITIMOS = {
+    "update booleano falso": {"plugins": [{"name": "pods", "status": "active", "version": "1.0", "update": False, "update_version": "", "auto_update": "off"}]},
+    "update booleano verdadeiro": {"plugins": [{"name": "pods", "status": "active", "version": "1.0", "update": True, "update_version": "", "auto_update": "off"}]},
+    "auto_update booleano falso": {"plugins": [{"name": "pods", "status": "active", "version": "1.0", "update": "none", "update_version": "", "auto_update": False}]},
+    "auto_update booleano verdadeiro": {"plugins": [{"name": "pods", "status": "active", "version": "1.0", "update": "none", "update_version": "", "auto_update": True}]},
+}
 with tempfile.TemporaryDirectory() as tmp:
     S = montar_saidas(tmp)
     base = deriva.carregar_base(S)
+    for nome, inv in LEGITIMOS.items():
+        try:
+            deriva.validar_inventario(inv)
+            deriva.comparar_inventario(base, inv, POLITICA)
+        except Exception as erro:  # noqa: BLE001
+            falhas.append(f"inventário legítimo ({nome}) foi recusado: {type(erro).__name__}: {erro}")
     for nome, inv in ESTRUTURAIS.items():
         for fn, chamada in (("comparar_inventario", lambda i=inv: deriva.comparar_inventario(base, i, POLITICA)),
                             ("aceitar @sem-base", lambda i=inv: deriva.aceitar(S, i, POLITICA, ["@sem-base"], AGORA)),
@@ -825,11 +1024,689 @@ with tempfile.TemporaryDirectory() as tmp:
         r = subprocess.run([sys.executable, "-I", str(INVENTARIO_PY), "--entrada", str(arq), "--saidas", str(S)], capture_output=True, text=True, timeout=60)
         checar(r.returncode == 2 and "Traceback" not in r.stderr + r.stdout and "ERRO" in r.stdout,
                f"inventario.py com {nome} deveria sair 2 com ERRO, sem traceback (rc={r.returncode}): {(r.stdout + r.stderr)[-300:]}")
+    for nome, inv in LEGITIMOS.items():
+        arq.write_text(json.dumps(inv))
+        r = subprocess.run([sys.executable, "-I", str(INVENTARIO_PY), "--entrada", str(arq), "--saidas", str(S)], capture_output=True, text=True, timeout=60)
+        checar(r.returncode in (0, 10) and "Traceback" not in r.stderr + r.stdout and "pods" in r.stdout and "ERRO" not in r.stdout,
+               f"inventario.py com {nome} (forma real do WP-CLI) deveria sair 0 ou 10 e listar o item (rc={r.returncode}): {(r.stdout + r.stderr)[-300:]}")
+    for nome, inv in DE_VERSAO_COM_UPDATE.items():
+        arq.write_text(json.dumps(inv))
+        r = subprocess.run([sys.executable, "-I", str(INVENTARIO_PY), "--entrada", str(arq), "--saidas", str(S)], capture_output=True, text=True, timeout=60)
+        checar(r.returncode in (0, 10) and "Traceback" not in r.stderr + r.stdout and "pods" in r.stdout,
+               f"inventario.py com {nome} deveria sair 0 ou 10 e listar o item, sem traceback (rc={r.returncode}): {(r.stdout + r.stderr)[-300:]}")
+    # JSON aninhado fundo demais: no Python 3.9 a 3.12 o `json.loads` levanta RecursionError (medido); o 3.14 devolve o valor, e aí a
+    # validação do inventário o recusa com mensagem. Nos dois casos a saída é 2, sem traceback.
+    # Nos três leitores da esteira o resultado é o mesmo: erro com mensagem e saída 2, nunca traceback.
+    fundo = "[" * 100000 + "]" * 100000
+    arq.write_text(fundo)
+    r = subprocess.run([sys.executable, "-I", str(INVENTARIO_PY), "--entrada", str(arq), "--saidas", str(S)], capture_output=True, text=True, timeout=60)
+    checar(r.returncode == 2 and "Traceback" not in r.stderr + r.stdout and "ERRO" in r.stdout,
+           f"inventario.py com JSON aninhado fundo deveria sair 2 com ERRO, sem traceback (rc={r.returncode}): {(r.stdout + r.stderr)[-200:]}")
+    (S / ACEITES_NOME).write_text(fundo)
+    b_fundo = deriva.carregar_base(S)
+    checar(any(ACEITES_NOME in a for a in b_fundo["avisos"]), f"deriva-aceita.json aninhado fundo vira aviso, sem derrubar a leitura: {b_fundo['avisos']}")
+    (S / ACEITES_NOME).unlink()
+    r = subprocess.run([sys.executable, "-I", str(RAIZ / "scripts/plugins/deriva.py"), "aceitar", "--saidas", str(S), "--entrada", str(arq), "--slugs", "pods"],
+                       capture_output=True, text=True, timeout=60)
+    checar(r.returncode == 2 and "Traceback" not in r.stderr + r.stdout and "ERRO" in r.stdout,
+           f"deriva.py aceitar com inventário aninhado fundo deveria sair 2 com ERRO, sem traceback (rc={r.returncode}): {(r.stdout + r.stderr)[-200:]}")
+    arq.write_text(json.dumps({"plugins": []}))
+    arq.with_name("fundo.json").write_text(fundo)
+    r = subprocess.run([sys.executable, "-I", str(RAIZ / "scripts/plugins/deriva.py"), "aceitar", "--saidas", str(S), "--entrada", str(arq), "--slugs", "pods", "--politica", str(arq.with_name("fundo.json"))],
+                       capture_output=True, text=True, timeout=60)
+    checar(r.returncode == 2 and "Traceback" not in r.stderr + r.stdout and "ERRO" in r.stdout,
+           f"deriva.py aceitar com política aninhada funda deveria sair 2 com ERRO, sem traceback (rc={r.returncode}): {(r.stdout + r.stderr)[-200:]}")
     # e o inventário bem formado continua saindo como antes: com o incidente de 10/12 (WooCommerce 11.3.2 contra 11.3.1), 10
     arq.write_text(json.dumps(INV_PROD))
     r = subprocess.run([sys.executable, "-I", str(INVENTARIO_PY), "--entrada", str(arq), "--saidas", str(S)], capture_output=True, text=True, timeout=60)
     checar(r.returncode == 10 and "deriva: plugin woocommerce esperado 11.3.1, atual 11.3.2" in r.stdout,
            f"inventário bem formado continua saindo 10 com a deriva nomeada (rc={r.returncode}): {(r.stdout + r.stderr)[-300:]}")
+
+# --- L6: um log que não é arquivo regular não pode pendurar a leitura (um FIFO nomeado como log bloquearia o `read_text()` para sempre) ---
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp)
+    gravar(S, "ok", "20261201-120000", log_novo({"woocommerce": "11.3.1"}))
+    os.mkfifo(S / "ensaio-ok" / "aplicar-plugins-20261202-120000.log")
+    # Um link para um dispositivo também não é arquivo regular. /dev/null, e não /dev/zero: o `read_text()` do código sem
+    # a guarda leria o /dev/zero sem fim (o `st_size` dele é 0, então o limite de tamanho não o pega) e inflaria a memória.
+    (S / "ensaio-ok" / "aplicar-plugins-20261203-120000.log").symlink_to("/dev/null")
+    resultado: dict = {}
+
+    def ler_base() -> None:
+        resultado["base"] = deriva.carregar_base(S)
+
+    fio = threading.Thread(target=ler_base, daemon=True)
+    fio.start()
+    fio.join(8)
+    if fio.is_alive():
+        falhas.append("carregar_base travou num log que não é arquivo regular (FIFO): o inventário inteiro ficaria pendurado")
+        try:  # destrava o leitor para o processo de teste poder terminar
+            os.close(os.open(S / "ensaio-ok" / "aplicar-plugins-20261202-120000.log", os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+        fio.join(3)
+    else:
+        b6 = resultado["base"]
+        checar(b6["itens"].get("woocommerce", {}).get("versao") == "11.3.1" and b6["aplicacoes"] == 1,
+               f"o log regular continua valendo, e o que não é arquivo regular não conta como aplicação: {b6['itens']} {b6['aplicacoes']}")
+        checar(sum("não é arquivo regular" in a for a in b6["avisos"]) == 2, f"cada log que não é arquivo regular vira aviso: {b6['avisos']}")
+
+# --- L6d: onde os logs são procurados e em que ordem. A pasta de saídas e cada subpasta DIRETA valem (a esteira aceita qualquer caminho de lock);
+#     uma sub-subpasta não. No empate de data entre dois logs, vence o último lido (a pasta de saídas primeiro, depois as subpastas por nome).
+#     Pasta que não existe, ou que é um arquivo, é "sem logs" e não é aviso; um nome de pasta com caractere fora do ASCII e um log com byte
+#     que não é UTF-8 não derrubam a leitura. O limite dos logs vale também para o arquivo de aceites. ---
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp)
+    (S / "aplicar-plugins-20261201-120000.log").write_text(log_novo({"na-raiz": "1.0.0", "empate": "1.0.0"}))
+    gravar(S, "b-segunda", "20261202-120000", log_novo({"na-subpasta": "2.0.0"}))
+    gravar(S, "a-primeira", "20261202-120000", log_novo({"empate": "2.0.0"}))
+    gravar(S, "b-segunda", "20261203-120000", log_novo({"empate": "3.0.0"}))
+    fundo = S / "ensaio-fundo" / "mais-fundo"
+    fundo.mkdir(parents=True)
+    (fundo / "aplicar-plugins-20261204-120000.log").write_text(log_novo({"na-sub-subpasta": "9.9.9"}))
+    gravar(S, "ação-ü", "20261205-120000", log_novo({"unicode": "4.0.0"}))
+    b6d = deriva.carregar_base(S)
+    checar(sorted(b6d["itens"]) == ["empate", "na-raiz", "na-subpasta", "unicode"] and b6d["aplicacoes"] == 5,
+           f"a raiz e as subpastas diretas valem (e a sub-subpasta não): {sorted(b6d['itens'])} {b6d['aplicacoes']}")
+    checar(b6d["itens"]["empate"]["versao"] == "3.0.0", f"o log mais novo vence, em qualquer pasta: {b6d['itens']['empate']}")
+    checar(b6d["avisos"] == [], f"nada disso é aviso: {b6d['avisos']}")
+    # empate exato de data: vence o último lido (a-primeira antes de b-segunda, pela ordem do nome)
+    empate = pathlib.Path(tmp) / "empate"
+    gravar(empate, "b", "20261210-120000", log_novo({"x": "2.0.0"}))
+    gravar(empate, "a", "20261210-120000", log_novo({"x": "1.0.0"}))
+    gravar(empate, "c", "20261210-120000", log_novo({"x": "3.0.0"}))
+    checar(deriva.carregar_base(empate)["itens"]["x"]["versao"] == "3.0.0", "no empate de data entre logs de pastas diferentes, vence a última pasta na ordem do nome")
+    # pasta inexistente, ou que é um arquivo: sem logs e sem aviso (o relatório já diz que nada foi lido)
+    arquivo6d = pathlib.Path(tmp) / "um-arquivo"
+    arquivo6d.write_text("x")
+    for rotulo6d, alvo6d in (("pasta que não existe", pathlib.Path(tmp) / "nao-existe"), ("caminho que é um arquivo", arquivo6d)):
+        b_ = deriva.carregar_base(alvo6d)
+        checar(b_["itens"] == {} and b_["avisos"] == [], f"{rotulo6d}: base vazia, sem aviso e sem exceção: {b_}")
+    # log com byte que não é UTF-8 (hook de terceiro que imprimiu latin-1): lê com substituição, e as linhas boas valem
+    ruim6d = pathlib.Path(tmp) / "ruim"
+    gravar(ruim6d, "x", "20261201-120000", "")
+    (ruim6d / "ensaio-x" / "aplicar-plugins-20261201-120000.log").write_bytes(b"aviso do hook: caf\xe9\n" + log_novo({"woocommerce": "11.3.1"}).encode("utf-8"))
+    checar(deriva.carregar_base(ruim6d)["itens"].get("woocommerce", {}).get("versao") == "11.3.1", "um byte que não é UTF-8 no log não derruba a leitura nem apaga as linhas boas")
+    # o arquivo de aceites passa do limite do chamador: o mesmo limite dos logs
+    pequeno6d = pathlib.Path(tmp) / "pequeno-limite"
+    pequeno6d.mkdir()
+    (pequeno6d / ACEITES_NOME).write_text(json.dumps({"aceites": {"pods": {"tipo": "plugin", "versao": "2.0.0", "antes": None, "aceito_em": "2026-12-04T10:00:00Z"}}}))
+    checar(deriva.carregar_base(pequeno6d, agora=dt.datetime(2026, 12, 13))["aceites"] == 1, "controle: com o limite padrão, o aceite pequeno é lido")
+    b_lim = deriva.carregar_base(pequeno6d, limite_log=50, agora=dt.datetime(2026, 12, 13))
+    checar(b_lim["aceites"] == 0 and any(ACEITES_NOME in a and "acima do limite de 50 bytes" in a for a in b_lim["avisos"]),
+           f"o limite que o chamador passa vale também para o arquivo de aceites: {b_lim['aceites']} {b_lim['avisos']}")
+
+# --- L6e: a ordem da listagem é do código, não do sistema de arquivos. O APFS devolve as pastas em ordem alfabética, e o ext4 do CI não: sem o
+#     `sorted`, o desempate de data entre logs de pastas diferentes dependeria de onde o teste roda. A listagem é entregue em ordem INVERTIDA. ---
+with tempfile.TemporaryDirectory() as tmp:
+    empate_o = pathlib.Path(tmp) / "empate-ordem"
+    gravar(empate_o, "a", "20261210-120000", log_novo({"x": "1.0.0"}))
+    gravar(empate_o, "b", "20261210-120000", log_novo({"x": "2.0.0"}))
+    gravar(empate_o, "c", "20261210-120000", log_novo({"x": "3.0.0"}))
+
+    class _ScandirInvertido:
+        """O que o sistema de arquivos pode fazer: devolver a listagem em qualquer ordem. Aqui, a pior para o desempate."""
+        def __init__(self, it) -> None:
+            self._it = it
+
+        def __enter__(self):
+            return list(reversed(list(self._it.__enter__())))
+
+        def __exit__(self, *args):
+            return self._it.__exit__(*args)
+
+    scandir_original = os.scandir
+    os.scandir = lambda caminho: _ScandirInvertido(scandir_original(caminho))
+    try:
+        b6e = deriva.carregar_base(empate_o)
+    finally:
+        os.scandir = scandir_original
+    checar(b6e["itens"]["x"]["versao"] == "3.0.0",
+           f"com a listagem entregue em ordem invertida, o desempate de data continua pela ordem do nome (a última pasta vence): {b6e['itens']['x']['versao']}")
+
+# --- L6f: o arquivo de aceites que não é UTF-8 (JSON é UTF-8) está corrompido, e não vale nem em parte. Com um decodificador que aceita qualquer
+#     byte (latin-1), uma entrada válida ao lado do byte ruim passaria a valer, e o arquivo corrompido seria lido como se estivesse inteiro. ---
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp)
+    gravar(S, "ok", "20261201-120000", log_novo({"woocommerce": "11.3.1"}))
+    (S / ACEITES_NOME).write_bytes(b'{"aceites": {"pods": {"tipo": "plugin", "versao": "2.0.0", "antes": "caf\xe9", "aceito_em": "2026-12-04T10:00:00Z"}}}')
+    b6f = deriva.carregar_base(S, agora=dt.datetime(2026, 12, 13))
+    checar(b6f["aceites"] == 0 and "pods" not in b6f["itens"] and any(ACEITES_NOME in a and "ilegível" in a and "UnicodeDecodeError" in a for a in b6f["avisos"]),
+           f"um aceites com byte que não é UTF-8 não vale em parte nenhuma e vira aviso com o tipo do erro: {b6f['aceites']} {sorted(b6f['itens'])} {b6f['avisos']}")
+    checar(b6f["itens"].get("woocommerce", {}).get("versao") == "11.3.1", "e o log continua valendo")
+
+# --- L6a: uma PASTA com nome de log (ou de aceites) também não é arquivo regular, e o aviso diz isso, e não "ilegível (Is a directory)" ---
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp)
+    gravar(S, "ok", "20261201-120000", log_novo({"woocommerce": "11.3.1"}))
+    (S / "ensaio-ok" / "aplicar-plugins-20261204-120000.log").mkdir()
+    (S / ACEITES_NOME).mkdir()
+    b6a = deriva.carregar_base(S)
+    checar(b6a["itens"].get("woocommerce", {}).get("versao") == "11.3.1" and b6a["aplicacoes"] == 1,
+           f"o log regular continua valendo ao lado de uma pasta com nome de log: {b6a['itens']} {b6a['aplicacoes']}")
+    checar(sum("não é arquivo regular" in a and "aplicar-plugins-20261204-120000.log" in a for a in b6a["avisos"]) == 1
+           and sum("não é arquivo regular" in a and ACEITES_NOME in a for a in b6a["avisos"]) == 1
+           and not any("Is a directory" in a for a in b6a["avisos"]),
+           f"pasta com nome de log ou de aceites: o aviso diz 'não é arquivo regular' (e não o erro do sistema): {b6a['avisos']}")
+
+# --- L6b: o arquivo de aceites tem as mesmas duas lacunas que o log tinha: um FIFO com o nome dele pendura a leitura (e, no `aceitar`, pendura
+#     segurando a trava), e um arquivo enorme infla a memória antes de qualquer validação. Mesma regra do log: só arquivo regular, até o limite. ---
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp)
+    gravar(S, "ok", "20261201-120000", log_novo({"woocommerce": "11.3.1"}))
+    os.mkfifo(S / ACEITES_NOME)
+    resultado6b: dict = {}
+
+    def ler_base_6b() -> None:
+        resultado6b["base"] = deriva.carregar_base(S)
+
+    fio6b = threading.Thread(target=ler_base_6b, daemon=True)
+    fio6b.start()
+    fio6b.join(8)
+    if fio6b.is_alive():
+        falhas.append("carregar_base travou num deriva-aceita.json que é um FIFO: o inventário inteiro ficaria pendurado")
+        try:  # destrava o leitor para o processo de teste poder terminar
+            os.close(os.open(S / ACEITES_NOME, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+        fio6b.join(3)
+    else:
+        b6b = resultado6b["base"]
+        checar(b6b["itens"].get("woocommerce", {}).get("versao") == "11.3.1" and b6b["aceites"] == 0
+               and any(ACEITES_NOME in a and "não é arquivo regular" in a for a in b6b["avisos"]),
+               f"um aceites que não é arquivo regular vira aviso, e o log continua valendo: {b6b['itens']} {b6b['avisos']}")
+    # o `aceitar` sobre o mesmo FIFO não pendura (e não segura a trava): conclui, substitui o arquivo e diz que o substituiu
+    resultado6c: dict = {}
+
+    def aceitar_6c() -> None:
+        try:
+            resultado6c["saida"] = deriva.aceitar(S, INV_PROD, POLITICA, ["woocommerce"], AGORA)
+        except BaseException as erro_:  # noqa: BLE001
+            resultado6c["erro"] = erro_
+
+    fio6c = threading.Thread(target=aceitar_6c, daemon=True)
+    fio6c.start()
+    fio6c.join(8)
+    if fio6c.is_alive():
+        falhas.append("aceitar travou num deriva-aceita.json que é um FIFO")
+        try:
+            os.close(os.open(S / ACEITES_NOME, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+        fio6c.join(3)
+    else:
+        checar("erro" not in resultado6c and any("AVISO" in m and ACEITES_NOME in m for m in resultado6c.get("saida", [])),
+               f"aceitar sobre um aceites que é FIFO conclui e avisa que o substituiu: {resultado6c}")
+        checar(stat.S_ISREG(os.stat(S / ACEITES_NOME).st_mode) and "woocommerce" in json.loads((S / ACEITES_NOME).read_text())["aceites"],
+               "depois do aceitar, o deriva-aceita.json é um arquivo regular com o aceite novo")
+
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp)
+    gravar(S, "ok", "20261201-120000", log_novo({"woocommerce": "11.3.1"}))
+    # JSON válido e enorme (2,1 MB, acima do limite de 2 MB): não é lido, vira aviso, e o log continua valendo
+    (S / ACEITES_NOME).write_text(json.dumps({"aceites": {}, "enchimento": "x" * 2_100_000}))
+    b6d = deriva.carregar_base(S)
+    checar(b6d["itens"].get("woocommerce", {}).get("versao") == "11.3.1" and b6d["aceites"] == 0
+           and any(ACEITES_NOME in a and "acima do limite" in a for a in b6d["avisos"]),
+           f"um aceites acima do limite não é lido: vira aviso, e o log continua valendo: {b6d['itens']} {b6d['avisos']}")
+    # controle: o mesmo arquivo, um pouco abaixo do limite, é lido (o limite não pode recusar o que cabe)
+    (S / ACEITES_NOME).write_text(json.dumps({"aceites": {"pods": {"tipo": "plugin", "versao": "2.0.0", "antes": None, "aceito_em": "2026-12-04T10:00:00Z"}},
+                                              "enchimento": "x" * 1_900_000}))
+    b6e = deriva.carregar_base(S, agora=dt.datetime(2026, 12, 13, 12, 0, 0))
+    checar(b6e["aceites"] == 1 and b6e["itens"].get("pods", {}).get("versao") == "2.0.0" and b6e["avisos"] == [],
+           f"controle: um aceites de 1,9 MB cabe no limite e é lido: {b6e['aceites']} {b6e['avisos']}")
+
+# --- L6c: o limite de tamanho é da LEITURA, não do `fstat`: um arquivo que cresce depois dele (um log que ainda está sendo escrito) ou um sistema de
+#     arquivos que informa tamanho 0 (/proc, alguns FUSE) passaria por um teste de tamanho prévio. Lê-se `limite + 1` bytes e recusa-se o que passa. ---
+import tracemalloc  # noqa: E402
+
+with tempfile.TemporaryDirectory() as tmp:
+    exato = pathlib.Path(tmp) / "exato.bin"
+    exato.write_bytes(b"z" * 1000)
+    mais_um = pathlib.Path(tmp) / "mais-um.bin"
+    mais_um.write_bytes(b"z" * 1001)
+    checar(deriva._ler_regular(exato, 1000) == (b"z" * 1000, ""), "o limite é exato: 1000 bytes cabem em 1000")
+    dados_m1, motivo_m1 = deriva._ler_regular(mais_um, 1000)
+    checar(dados_m1 == b"" and motivo_m1 == "acima do limite de 1000 bytes", f"1001 bytes não cabem em 1000, e nada do arquivo é devolvido: {dados_m1[:8]!r} {motivo_m1!r}")
+    vazio6c = pathlib.Path(tmp) / "vazio.bin"
+    vazio6c.write_bytes(b"")
+    checar(deriva._ler_regular(vazio6c, 1000) == (b"", ""), "o arquivo vazio é regular, cabe e devolve vazio sem motivo")
+    # a leitura de um arquivo grande não o carrega inteiro na memória: 64 MB esparsos (sem ocupar disco) contra um limite de 1 MB
+    esparso = pathlib.Path(tmp) / "esparso.bin"
+    with open(esparso, "wb") as f_:
+        f_.truncate(64 * 1024 * 1024)
+    tracemalloc.start()
+    try:
+        dados_e, motivo_e = deriva._ler_regular(esparso, 1024 * 1024)
+        _, pico = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    checar(dados_e == b"" and motivo_e == "acima do limite de 1048576 bytes", f"o arquivo esparso de 64 MB é recusado pelo limite de 1 MB: {len(dados_e)} {motivo_e!r}")
+    checar(pico < 8 * 1024 * 1024, f"a leitura do arquivo de 64 MB parou perto do limite de 1 MB, sem carregá-lo inteiro: pico de memória {pico / 1024 / 1024:.1f} MB")
+
+# --- L9: pasta de saídas (ou subpasta, onde ficam os logs) que não se lê. A afirmação é "o que é ignorado por ilegibilidade vira aviso, nunca
+#     silêncio": o `glob` engoliu o erro de permissão nas quatro versões medidas, 3.9, 3.11, 3.12 e 3.14 (a base "sem nenhuma aplicação" passava por saúde), e o `exists()` e o
+#     `is_dir()` de um filho da pasta sem travessia levantavam PermissionError no 3.9 a 3.12 (traceback, saída 1, fora do contrato 0/10/2).
+#     O aviso é UM só, com a contagem, mesmo com várias pastas. ---
+if os.geteuid() == 0:
+    print("SKIP: pasta ilegível: o root lê qualquer pasta, e esta parte do teste não provaria nada")
+else:
+    def base_sem_excecao(pasta: pathlib.Path) -> tuple[dict | None, BaseException | None]:
+        try:
+            return deriva.carregar_base(pasta), None
+        except Exception as erro_:  # noqa: BLE001 - o que importa é o que escapou
+            return None, erro_
+
+    def pastas_ilegiveis(avisos_: list[str]) -> list[str]:
+        return [a for a in avisos_ if "pasta" in a and "ilegível" in a and "não conta" in a]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        S = pathlib.Path(tmp)
+        gravar(S, "ok", "20261201-120000", log_novo({"woocommerce": "11.3.1"}))
+        gravar(S, "fechado", "20261202-120000", log_novo({"megamenu": "3.10.11"}))
+        gravar(S, "fechado2", "20261203-120000", log_novo({"fluentform": "6.2.18"}))
+        (S / ACEITES_NOME).write_text(json.dumps({"aceites": {"pods": {"tipo": "plugin", "versao": "2.0.0", "antes": None, "aceito_em": "2026-12-04T10:00:00Z"}}}))
+        # controle positivo: com tudo legível, os três logs e o aceite valem e não há aviso nenhum
+        b9, e9 = base_sem_excecao(S)
+        checar(e9 is None and sorted(b9["itens"]) == ["fluentform", "megamenu", "pods", "woocommerce"] and b9["avisos"] == [],
+               f"controle: com tudo legível, os logs e o aceite valem e não há aviso ({e9!r}): {b9 and (sorted(b9['itens']), b9['avisos'])}")
+        # (a) duas subpastas sem leitura: o que está nas outras vale, e um aviso só diz quantas e quais
+        (S / "ensaio-fechado").chmod(0)
+        (S / "ensaio-fechado2").chmod(0)
+        inv9 = S / "inv9.json"      # na pasta de saídas: não é pasta e não casa com o padrão de log, então a leitura da base o ignora
+        inv9.write_text(json.dumps(INV_PROD))
+        try:
+            b9, e9 = base_sem_excecao(S)
+            cli9 = subprocess.run([sys.executable, "-I", str(INVENTARIO_PY), "--entrada", str(inv9), "--saidas", str(S)], capture_output=True, text=True, timeout=60)
+        finally:
+            (S / "ensaio-fechado").chmod(0o755)
+            (S / "ensaio-fechado2").chmod(0o755)
+        checar(e9 is None, f"duas subpastas sem leitura não podem levantar exceção: {e9!r}")
+        if e9 is None:
+            checar(sorted(b9["itens"]) == ["pods", "woocommerce"] and b9["aplicacoes"] == 1,
+                   f"o que está nas pastas legíveis e o aceite continuam valendo: {sorted(b9['itens'])} {b9['aplicacoes']}")
+            ilegiveis9 = pastas_ilegiveis(b9["avisos"])
+            checar(len(ilegiveis9) == 1 and "2 pasta(s)" in ilegiveis9[0] and "ensaio-fechado" in ilegiveis9[0] and "ensaio-fechado2" in ilegiveis9[0]
+                   and "PermissionError" in ilegiveis9[0] and "\n" not in ilegiveis9[0],
+                   f"as subpastas sem leitura viram UM aviso, com a contagem, os nomes e o erro: {b9['avisos']}")
+        # o inventário (a CLI, em Python 3.9 e 3.14 o mesmo contrato) mostra o aviso ao operador e não sai com traceback
+        checar(cli9 is not None and cli9.returncode == 10 and "AVISO" in cli9.stdout and "ensaio-fechado" in cli9.stdout and "Traceback" not in cli9.stdout + cli9.stderr,
+               f"inventario.py com subpasta sem leitura avisa e segue o contrato (rc={cli9 and cli9.returncode}): {cli9 and (cli9.stdout + cli9.stderr)[-300:]}")
+        # controle: devolvidas as permissões, o mesmo caminho volta a ler os três logs e sem aviso
+        b9, e9 = base_sem_excecao(S)
+        checar(e9 is None and b9["aplicacoes"] == 3 and pastas_ilegiveis(b9["avisos"]) == [], f"controle: com as permissões de volta não há aviso e os 3 logs valem: {b9 and (b9['aplicacoes'], b9['avisos'])}")
+
+    # (b) a própria pasta de saídas sem leitura (chmod 0): base vazia com aviso, nunca exceção (o `exists()` do 3.9 levantava PermissionError)
+    with tempfile.TemporaryDirectory() as tmp:
+        S = pathlib.Path(tmp) / "saidas"
+        gravar(S, "ok", "20261201-120000", log_novo({"woocommerce": "11.3.1"}))
+        (S / ACEITES_NOME).write_text(json.dumps({"aceites": {}}))
+        S.chmod(0)
+        try:
+            b9, e9 = base_sem_excecao(S)
+        finally:
+            S.chmod(0o755)
+        checar(e9 is None, f"a pasta de saídas sem leitura não pode levantar exceção: {e9!r}")
+        if e9 is None:
+            checar(b9["itens"] == {} and b9["aplicacoes"] == 0, f"nada foi lido: {b9['itens']} {b9['aplicacoes']}")
+            checar(len(pastas_ilegiveis(b9["avisos"])) == 1 and "PermissionError" in " ".join(b9["avisos"]),
+                   f"a pasta de saídas sem leitura vira aviso (e não base vazia em silêncio): {b9['avisos']}")
+
+    # (c) a pasta de saídas com leitura e sem travessia (r--): dá para listar os nomes, não para entrar em nenhum. O `DirEntry.is_dir()` usa o tipo da
+    #     listagem e não precisa de travessia, então as subpastas existem e a falha vem ao entrar nelas; o arquivo de aceites também não abre.
+    with tempfile.TemporaryDirectory() as tmp:
+        S = pathlib.Path(tmp) / "saidas"
+        gravar(S, "ok", "20261201-120000", log_novo({"woocommerce": "11.3.1"}))
+        (S / ACEITES_NOME).write_text(json.dumps({"aceites": {}}))
+        S.chmod(0o400)
+        try:
+            b9, e9 = base_sem_excecao(S)
+        finally:
+            S.chmod(0o755)
+        checar(e9 is None, f"a pasta de saídas sem travessia não pode levantar exceção: {e9!r}")
+        if e9 is None:
+            checar(b9["itens"] == {} and len(pastas_ilegiveis(b9["avisos"])) == 1, f"sem travessia, nada é lido e há aviso: {b9['itens']} {b9['avisos']}")
+
+    # (f) um link para uma pasta que não se alcança: o tipo da entrada não se sabe (`DirEntry.is_dir()` levanta PermissionError nos dois Pythons,
+    #     medido), e a listagem não pode cair nem calar. Vira a mesma pasta ilegível, com o nome do link.
+    with tempfile.TemporaryDirectory() as tmp:
+        S = pathlib.Path(tmp) / "saidas"
+        gravar(S, "ok", "20261201-120000", log_novo({"woocommerce": "11.3.1"}))
+        fora = pathlib.Path(tmp) / "fora"
+        (fora / "sub").mkdir(parents=True)
+        (S / "ensaio-link").symlink_to(fora / "sub")
+        fora.chmod(0)
+        try:
+            b9, e9 = base_sem_excecao(S)
+        finally:
+            fora.chmod(0o755)
+        checar(e9 is None and sorted(b9["itens"]) == ["woocommerce"] and len(pastas_ilegiveis(b9["avisos"])) == 1 and "ensaio-link" in " ".join(b9["avisos"]),
+               f"um link para pasta inalcançável vira pasta ilegível, com o nome do link, e o resto vale ({e9!r}): {b9 and (sorted(b9['itens']), b9['avisos'])}")
+
+    # (e) um LOG que existe e não abre (chmod 0, ou o disco recusou): vira aviso com o tipo do erro e o texto do sistema, SEM o caminho inteiro
+    #     (o nome das pastas de cima vem de quem montou a pasta de saídas), e os outros logs seguem valendo
+    with tempfile.TemporaryDirectory() as tmp:
+        S = pathlib.Path(tmp)
+        gravar(S, "ok", "20261201-120000", log_novo({"woocommerce": "11.3.1"}))
+        gravar(S, "fechado", "20261202-120000", log_novo({"megamenu": "3.10.11"}))
+        trancado = S / "ensaio-fechado" / "aplicar-plugins-20261202-120000.log"
+        trancado.chmod(0)
+        try:
+            b9, e9 = base_sem_excecao(S)
+        finally:
+            trancado.chmod(0o644)
+        checar(e9 is None and sorted(b9["itens"]) == ["woocommerce"] and b9["aplicacoes"] == 1,
+               f"um log que não abre não derruba a leitura, e o outro continua valendo ({e9!r}): {b9 and (sorted(b9['itens']), b9['aplicacoes'])}")
+        if e9 is None:
+            ilegivel9 = [a for a in b9["avisos"] if "aplicar-plugins-20261202-120000.log" in a]
+            checar(len(ilegivel9) == 1 and "ilegível" in ilegivel9[0] and "PermissionError" in ilegivel9[0] and "Permission denied" in ilegivel9[0]
+                   and str(S) not in ilegivel9[0] and "[Errno" not in ilegivel9[0],
+                   f"o aviso do log que não abre traz o tipo e o texto do sistema, e não o caminho nem o errno: {b9['avisos']}")
+
+    # (g) o arquivo de ACEITES que existe e não abre: o mesmo aviso do log (tipo do erro e texto do sistema, sem o caminho nem o errno), a base cai
+    #     para as aplicações, e o outro lado continua valendo. Era o OSError que a leitura direta (sem `exists()`) passou a tratar.
+    with tempfile.TemporaryDirectory() as tmp:
+        S = pathlib.Path(tmp)
+        gravar(S, "ok", "20261201-120000", log_novo({"woocommerce": "11.3.1"}))
+        aceites_g = S / ACEITES_NOME
+        aceites_g.write_text(json.dumps({"aceites": {"pods": {"tipo": "plugin", "versao": "2.0.0", "antes": None, "aceito_em": "2026-12-04T10:00:00Z"}}}))
+        aceites_g.chmod(0)
+        try:
+            b9, e9 = base_sem_excecao(S)
+        finally:
+            aceites_g.chmod(0o644)
+        checar(e9 is None and sorted(b9["itens"]) == ["woocommerce"] and b9["aceites"] == 0,
+               f"um aceites que não abre não derruba a leitura, e as aplicações continuam valendo ({e9!r}): {b9 and (sorted(b9['itens']), b9['aceites'])}")
+        if e9 is None:
+            avisos_g = [a for a in b9["avisos"] if a.startswith(ACEITES_NOME)]
+            checar(len(avisos_g) == 1 and "ilegível" in avisos_g[0] and "PermissionError" in avisos_g[0] and "Permission denied" in avisos_g[0]
+                   and str(S) not in avisos_g[0] and "[Errno" not in avisos_g[0],
+                   f"o aviso do aceites que não abre traz o tipo e o texto do sistema, e não o caminho nem o errno: {b9['avisos']}")
+
+    # (d) um aviso que diz o nome da pasta não pode carregar o nome cru: ESC e quebra de linha no nome de uma subpasta saem saneados
+    with tempfile.TemporaryDirectory() as tmp:
+        S = pathlib.Path(tmp)
+        hostil = S / "ensaio-\x1b[31m\nlinha falsa"
+        hostil.mkdir()
+        (hostil / "aplicar-plugins-20261201-120000.log").write_text(log_novo({"woocommerce": "11.3.1"}))
+        hostil.chmod(0)
+        try:
+            b9, e9 = base_sem_excecao(S)
+        finally:
+            hostil.chmod(0o755)
+        checar(e9 is None and len(pastas_ilegiveis(b9["avisos"])) == 1 and all("\x1b" not in a and "\n" not in a for a in b9["avisos"]),
+               f"o nome da subpasta ilegível sai saneado, numa linha só ({e9!r}): {b9 and b9['avisos']!r}")
+
+# --- L8: log com carimbo no FUTURO (relógio errado, arquivo copiado, nome forjado) vence qualquer aceite e deixaria a deriva sem saída ---
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp)
+    gravar(S, "ok", "20261201-120000", log_novo({"woocommerce": "11.3.1"}))
+    gravar(S, "futuro", "20991231-235959", log_novo({"woocommerce": "99.0.0"}))
+    b8 = deriva.carregar_base(S, agora=dt.datetime(2026, 12, 13, 12, 0, 0))
+    checar(b8["itens"].get("woocommerce", {}).get("versao") == "11.3.1" and b8["aplicacoes"] == 1,
+           f"log com carimbo no futuro não vale como linha de base: {b8['itens']} {b8['aplicacoes']}")
+    checar(any("futuro" in a and "20991231-235959" in a for a in b8["avisos"]), f"log com carimbo no futuro vira aviso, com o nome do arquivo: {b8['avisos']}")
+    # aceite com data no futuro: também não vale (venceria toda aplicação seguinte), e vira aviso
+    (S / ACEITES_NOME).write_text(json.dumps({"aceites": {"megamenu": {"tipo": "plugin", "versao": "9.9.9", "antes": None, "aceito_em": "2099-01-01T00:00:00Z"}}}))
+    b8b = deriva.carregar_base(S, agora=dt.datetime(2026, 12, 13, 12, 0, 0))
+    checar("megamenu" not in b8b["itens"] and any("futuro" in a for a in b8b["avisos"]), f"aceite com data no futuro não vale, com aviso: {b8b['itens']} {b8b['avisos']}")
+    # a hora de agora tem uma folga pequena (relógios diferentes): um log de poucos minutos à frente ainda vale
+    gravar(S, "quase", "20261213-120200", log_novo({"fluentform": "6.2.18"}))
+    b8c = deriva.carregar_base(S, agora=dt.datetime(2026, 12, 13, 12, 0, 0))
+    checar(b8c["itens"].get("fluentform", {}).get("versao") == "6.2.18", f"dois minutos à frente é diferença de relógio, não futuro: {b8c['itens']}")
+
+# O `aceitar` regrava o arquivo de aceites. O aceite com data no futuro, que a base já ignora, não é regravado, e a saída diz que ele
+# saiu (sem o aviso, o que o arquivo tinha sumiria sem ninguém saber). O aceite válido que já estava lá continua.
+with tempfile.TemporaryDirectory() as tmp:
+    S = montar_saidas(tmp)
+    (S / ACEITES_NOME).write_text(json.dumps({"aceites": {
+        "megamenu": {"tipo": "plugin", "versao": "9.9.9", "antes": None, "aceito_em": "2099-01-01T00:00:00Z"},
+        "fluentform": {"tipo": "plugin", "versao": "6.2.18", "antes": None, "aceito_em": "2026-12-01T00:00:00Z"}}}))
+    msgs_f = deriva.aceitar(S, INV_PROD, POLITICA, ["woocommerce"], AGORA)
+    gravado_f = json.loads((S / ACEITES_NOME).read_text())["aceites"]
+    checar(sorted(gravado_f) == ["fluentform", "woocommerce"], f"o aceite do futuro sai do arquivo e o válido fica: {sorted(gravado_f)}")
+    checar(any(m.startswith("AVISO") and "megamenu" in m and "futuro" in m for m in msgs_f), f"o aceitar diz que o aceite do futuro foi ignorado: {msgs_f}")
+
+# --- S1: o log no formato ANTERIOR ao #430 não tem versão validada pelo job: o que não parece versão não vira linha de base ---
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp)
+    # Medido: a regex do formato antigo (`^  (\S+) ?(\S*)\s*$`) aceita `Notice:` e `Mixed-Case` como NOME de item, com versão boa.
+    # Cada defeito tem o seu caso: versão ruim com nome bom (ESC, "Warning:") e nome ruim com versão boa (maiúscula, dois-pontos).
+    gravar(S, "antigo", "20261201-120000", log_antigo({"woocommerce": "\x1b[31m11.3.1\x1b[0m", "bnfw": "Warning:", "megamenu": "3.10.11", "x-ok": "1.0",
+                                                       "Notice:": "1.0", "Mixed-Case": "2.0"}))
+    b1 = deriva.carregar_base(S)
+    esp1 = {s: i["versao"] for s, i in b1["itens"].items()}
+    checar(esp1 == {"megamenu": "3.10.11", "x-ok": "1.0"}, f"log antigo: só entra o que parece nome e versão (sem ESC, 'Warning:', 'Notice:' nem maiúscula): {esp1}")
+    checar(all(a.isprintable() for a in b1["avisos"]), f"o aviso nunca carrega o controle cru: {b1['avisos']!r}")
+    checar(any("descartad" in a and "woocommerce" in a and "bnfw" in a and "Notice:" in a and "Mixed-Case" in a for a in b1["avisos"]),
+           f"o que foi descartado do log antigo vira UM aviso que nomeia os itens: {b1['avisos']}")
+    checar(sum("descartad" in a for a in b1["avisos"]) == 1, f"um aviso só, e não um por item: {b1['avisos']}")
+
+# --- S2: o nome do log e o `@@STATUS=` do job são texto de arquivo, e `\d` casa dígito de qualquer escrita (٠ é 0). Dois casos, cada um
+#     com a sua prova (medido em 3.14.5 e 3.9.20):
+#       - `@@STATUS=٠`: o log só parece terminado. Valia antes de trocar por `[0-9]` (tem RED).
+#       - carimbo com o ANO em dígitos árabes e o resto ASCII (`٢٠٢٦1201-120000`): o `strptime` ACEITA (só recusa quando o carimbo todo,
+#         ou a hora, é árabe), então a única guarda dele é o `[0-9]` da regex do nome. O nome com `\n` no fim o `glob` já não lista. ---
+with tempfile.TemporaryDirectory() as tmp:
+    S = pathlib.Path(tmp)
+    pasta_s2 = S / "ensaio-s2"
+    pasta_s2.mkdir()
+    for carimbo, item in (("٢٠٢٦1201-120000", "ano-arabe"), ("٢٠٢٦١٢٠١-١٢٠٠٠٠", "tudo-arabe"), ("20261201-١٢٠٠٠٠", "hora-arabe")):
+        (pasta_s2 / f"aplicar-plugins-{carimbo}.log").write_text(log_novo({item: "1.0"}))
+    (pasta_s2 / "aplicar-plugins-20261201-120001.log\n").write_text(log_novo({"quebra-no-nome": "1.0"}))
+    (pasta_s2 / "aplicar-plugins-20261201-120002.log").write_text(log_novo({"status-arabe": "1.0"}, status="٠"))
+    (pasta_s2 / "aplicar-plugins-20261201-120003.log").write_text(log_novo({"status-com-lixo": "1.0"}, status="0\x00"))
+    (pasta_s2 / "aplicar-plugins-20261201-120004.log").write_text(log_novo({"controle-ok": "1.0"}))
+    bs2 = deriva.carregar_base(S)
+    checar(sorted(bs2["itens"]) == ["controle-ok"] and bs2["aplicacoes"] == 1,
+           f"só o log de nome ASCII com `@@STATUS=` ASCII vale (o controle); o resto não é aplicação: {sorted(bs2['itens'])} {bs2['aplicacoes']}")
+    # O `\Z` do nome só se prova no padrão em si: o `glob` nunca lista `...log\n`, então pela leitura da pasta o `$` seria equivalente.
+    checar(deriva._LOG.match("aplicar-plugins-20261201-120000.log") is not None, "controle: o nome certo casa com o padrão do log")
+    checar(deriva._LOG.match("aplicar-plugins-20261201-120000.log\n") is None, "nome com \\n no fim não é nome de log (`\\Z`, e não `$`)")
+
+# --- o `aceitar` não grava por cima de um deriva-aceita.json que não conseguiu ler, sem dizer: os avisos vão para a saída ---
+with tempfile.TemporaryDirectory() as tmp:
+    S = montar_saidas(tmp)
+    (S / ACEITES_NOME).write_text("{ isto nao e json")
+    saida_aceite = deriva.aceitar(S, INV_PROD, POLITICA, ["woocommerce"], AGORA)
+    checar(any("AVISO" in m and ACEITES_NOME in m for m in saida_aceite),
+           f"aceitar sobre um arquivo de aceites ilegível deveria dizer que o substituiu: {saida_aceite}")
+
+# --- L7: duas execuções de `aceitar` ao mesmo tempo perdiam um aceite (lê o arquivo, soma o item, grava por cima). A trava é
+#     um flock no arquivo `deriva.TRAVA`, e o teste a prova sem depender de sorte: com a trava TOMADA por outro processo, o
+#     `aceitar` espera e não grava nada; solta a trava, ele termina e grava. Uma corrida de quatro processos só passaria às vezes
+#     sem a correção, e um teste que passa sem a correção não prova nada. ---
+import fcntl  # noqa: E402
+
+with tempfile.TemporaryDirectory() as tmp:
+    S = montar_saidas(tmp)
+    inv_l7 = {"plugins": [{"name": "woocommerce", "status": "active", "version": "9.9.9", "update": "none", "update_version": "", "auto_update": "off"}]}
+    entrada_l7 = pathlib.Path(tmp) / "inv-l7.json"
+    entrada_l7.write_text(json.dumps(inv_l7))
+    cmd_l7 = [sys.executable, "-I", str(RAIZ / "scripts/plugins/deriva.py"), "aceitar", "--saidas", str(S), "--entrada", str(entrada_l7), "--slugs", "woocommerce"]
+    fd_trava = os.open(S / deriva.TRAVA, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd_trava, fcntl.LOCK_EX)
+    proc = subprocess.Popen(cmd_l7, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        try:
+            proc.wait(timeout=2)
+            falhas.append("aceitar terminou com a trava tomada por outro processo: duas execuções ao mesmo tempo perderiam um aceite")
+        except subprocess.TimeoutExpired:
+            pass
+        checar(not (S / ACEITES_NOME).exists(), "enquanto outro processo tem a trava, o aceitar não grava nada")
+    finally:
+        fcntl.flock(fd_trava, fcntl.LOCK_UN)
+        os.close(fd_trava)
+    saida_l7, erro_l7 = proc.communicate(timeout=60)
+    gravado_l7 = json.loads((S / ACEITES_NOME).read_text())["aceites"] if (S / ACEITES_NOME).exists() else {}
+    checar(proc.returncode == 0 and "woocommerce" in gravado_l7, f"solta a trava, o aceitar termina e grava (rc={proc.returncode}): {saida_l7[-120:]} {erro_l7[-120:]}")
+    # a trava é solta quando o aceitar falha: um segundo aceitar logo depois não pode ficar esperando
+    (S / ACEITES_NOME).unlink()
+    ruim_l7 = pathlib.Path(tmp) / "ruim-l7.json"
+    ruim_l7.write_text(json.dumps({"plugins": [{"name": "woocommerce", "status": "active", "version": "9.9.9"}], "temas": "kadence"}))
+    r = subprocess.run(cmd_l7[:-4] + ["--entrada", str(ruim_l7), "--slugs", "woocommerce"], capture_output=True, text=True, timeout=30)
+    checar(r.returncode == 2, f"aceitar com inventário malformado sai 2 (saiu {r.returncode}): {r.stdout[-100:]}")
+    r = subprocess.run(cmd_l7, capture_output=True, text=True, timeout=30)
+    checar(r.returncode == 0 and (S / ACEITES_NOME).exists(), f"depois de uma falha a trava foi solta e o aceitar seguinte conclui (rc={r.returncode}): {r.stdout[-100:]} {r.stderr[-100:]}")
+    # a trava é solta ao fim do `aceitar`, com sucesso ou com falha DENTRO dela (a gravação que falha): quem tentar tomá-la logo depois
+    # consegue sem esperar. Sem isto, uma trava que nunca é solta só apareceria como um teste pendurado, e não como falha.
+    def trava_livre() -> bool:
+        fd_ = os.open(S / deriva.TRAVA, os.O_RDWR)
+        try:
+            fcntl.flock(fd_, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(fd_)
+    deriva.aceitar(S, inv_l7, POLITICA, ["woocommerce"], AGORA + dt.timedelta(minutes=5))
+    checar(trava_livre(), "depois de um aceitar que concluiu, a trava está livre")
+    original_gravar = deriva._gravar_aceites
+    def gravar_que_falha(*a, **k):
+        raise OSError("disco cheio (simulado)")
+    deriva._gravar_aceites = gravar_que_falha
+    try:
+        inv_novo = {"plugins": [{"name": "megamenu", "status": "active", "version": "9.9.9", "update": "none", "update_version": "", "auto_update": "off"}]}
+        deriva.aceitar(S, inv_novo, POLITICA, ["megamenu"], AGORA + dt.timedelta(minutes=6))
+        falhas.append("aceitar com a gravação falhando deveria propagar o erro")
+    except OSError:
+        pass
+    finally:
+        deriva._gravar_aceites = original_gravar
+    checar(trava_livre(), "depois de um aceitar que falhou na gravação, a trava está livre")
+    # e quatro aceitar ao mesmo tempo, de verdade, todos saem 0 e nenhum aceite se perde (a trava não pode travar tudo)
+    (S / ACEITES_NOME).unlink()
+    slugs_l7 = ["woocommerce", "megamenu", "fluentform", "pods"]
+    inv_quatro = {"plugins": [{"name": s_, "status": "active", "version": "9.9.9", "update": "none", "update_version": "", "auto_update": "off"} for s_ in slugs_l7]}
+    entrada_l7.write_text(json.dumps(inv_quatro))
+    procs = [subprocess.Popen(cmd_l7[:-1] + [s_], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for s_ in slugs_l7]
+    codigos = [(pr.communicate(timeout=60), pr.returncode) for pr in procs]
+    gravados = json.loads((S / ACEITES_NOME).read_text())["aceites"]
+    checar(all(rc == 0 for _, rc in codigos) and sorted(gravados) == sorted(slugs_l7),
+           f"quatro aceitar simultâneos: todos saem 0 e todos os aceites ficam: {[rc for _, rc in codigos]} {sorted(gravados)}")
+
+# --- pasta de saídas que não dá para usar (disco só leitura, dono errado, caminho que é um arquivo): o `aceitar` precisa dela para a
+#     trava, para ler a base e para gravar o aceite, e a falha é erro com mensagem e saída 2, e não traceback (saída 1). Antes da
+#     trava, só o pedido que gravava chegava ao erro; com a trava, todo pedido que passa da conferência chega. O erro que o Python
+#     levanta não é sempre `PermissionError`: pasta montada só leitura dá `OSError` com errno EROFS, e um caminho que já é um
+#     arquivo dá `FileExistsError`/`NotADirectoryError`. Por isso há um caso que não depende de permissão (roda até como root).
+#     A mensagem não diz "gravar": o erro pode ter vindo da leitura, e o texto não pode afirmar o que não foi verificado. ---
+with tempfile.TemporaryDirectory() as tmp:
+    entrada_ro = pathlib.Path(tmp) / "inv-ro.json"
+    entrada_ro.write_text(json.dumps({"plugins": [{"name": "woocommerce", "status": "active", "version": "9.9.9", "update": "none", "update_version": "", "auto_update": "off"}]}))
+
+    def aceitar_cli(saidas: pathlib.Path, entrada: pathlib.Path = entrada_ro, slug: str = "woocommerce") -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-I", str(RAIZ / "scripts/plugins/deriva.py"), "aceitar", "--saidas", str(saidas),
+                               "--entrada", str(entrada), "--slugs", slug], capture_output=True, text=True, timeout=30)
+
+    def checar_erro_de_pasta(rotulo: str, alvo: pathlib.Path, r: subprocess.CompletedProcess, excecao: str) -> None:
+        saida_ = r.stdout + r.stderr
+        # `[:100]`: a mensagem corta o caminho em 120 caracteres, e um TMPDIR comprido não pode derrubar o teste
+        checar(r.returncode == 2 and "Traceback" not in saida_ and r.stdout.startswith("ERRO: a pasta de saídas não pôde ser usada")
+               and str(alvo)[:100] in r.stdout and excecao in r.stdout,
+               f"aceitar com {rotulo} deveria sair 2 com ERRO que diz que a pasta não pôde ser usada, nomeia a pasta e a exceção ({excecao}), sem traceback "
+               f"(rc={r.returncode}): {saida_[-260:]}")
+        checar(len(r.stdout.strip().splitlines()) == 1, f"o ERRO de {rotulo} é uma linha só: {r.stdout[-200:]!r}")
+
+    # (a) o caminho já existe e é um arquivo: não depende de permissão, e o erro não é PermissionError
+    arquivo_no_lugar = pathlib.Path(tmp) / "saidas-que-e-arquivo"
+    arquivo_no_lugar.write_text("conteúdo que ninguém pode perder\n")
+    checar_erro_de_pasta("a pasta de saídas sendo um arquivo", arquivo_no_lugar, aceitar_cli(arquivo_no_lugar), "FileExistsError")
+    checar(arquivo_no_lugar.read_text() == "conteúdo que ninguém pode perder\n", "o arquivo que estava no lugar da pasta continua intacto")
+    # (b) o pai do caminho é um arquivo: o `mkdir` não consegue criar a pasta por baixo dele
+    checar_erro_de_pasta("a pasta-mãe sendo um arquivo", arquivo_no_lugar / "saidas", aceitar_cli(arquivo_no_lugar / "saidas"), "NotADirectoryError")
+    checar(arquivo_no_lugar.read_text() == "conteúdo que ninguém pode perder\n", "o arquivo que estava no lugar da pasta-mãe continua intacto")
+    # (c) o caminho vem do operador e o erro do Python o repete: quebra de linha e ESC no nome não viram linha falsa na saída
+    hostil = pathlib.Path(tmp) / "saidas\x1b[31m\nERRO: linha falsa"
+    hostil.write_text("x\n")
+    r = aceitar_cli(hostil)
+    checar(r.returncode == 2 and "Traceback" not in r.stdout + r.stderr and r.stdout.startswith("ERRO: a pasta de saídas não pôde ser usada")
+           and "FileExistsError" in r.stdout and "linha falsa" in r.stdout and "\x1b" not in r.stdout and len(r.stdout.strip().splitlines()) == 1,
+           f"o nome da pasta com ESC e quebra de linha sai saneado, numa linha só (rc={r.returncode}): {r.stdout[-200:]!r}")
+    # (e) um caminho longo (o sistema aceita 1 KB no macOS e 4 KB no Linux) e o erro do Python o repete inteiro: a mensagem tem tamanho
+    #     limitado. O `repr` do nome dentro do OSError já escapa o ESC e a quebra de linha, então só o tamanho depende do `sanear`.
+    arquivo_longo = pathlib.Path(tmp) / ("a" * 200)
+    arquivo_longo.write_text("x\n")
+    r = aceitar_cli(arquivo_longo / ("b" * 200) / ("c" * 200))
+    checar(r.returncode == 2 and r.stdout.startswith("ERRO: a pasta de saídas não pôde ser usada") and "NotADirectoryError" in r.stdout
+           and len(r.stdout) < 500 and "…" in r.stdout,
+           f"a mensagem de uma pasta de caminho longo tem tamanho limitado (rc={r.returncode}, {len(r.stdout)} caracteres): {r.stdout[:140]!r}")
+
+    # (f) uma falha na SAÍDA PADRÃO (pipe fechado, como em `| head`) não é falha da pasta: o aceite já foi gravado, o erro do `print` segue
+    #     como está e a mensagem da pasta não aparece. É por isso que o `print` fica fora do `try` do `main`. A saída falha só na primeira
+    #     escrita: se o `print` estivesse dentro do `try`, o erro seria convertido e a mensagem "ERRO: a pasta…" iria para a saída.
+    class SaidaQueFalhaUmaVez:
+        def __init__(self) -> None:
+            self.chamadas = 0
+            self.escrito: list[str] = []
+
+        def write(self, texto: str) -> int:
+            self.chamadas += 1
+            if self.chamadas == 1:
+                raise BrokenPipeError(32, "Broken pipe")
+            self.escrito.append(texto)
+            return len(texto)
+
+        def flush(self) -> None:
+            pass
+
+    pasta_f = pathlib.Path(tmp) / "saidas-f"
+    saida_f, stdout_original, escapou_f = SaidaQueFalhaUmaVez(), sys.stdout, None
+    sys.stdout = saida_f
+    try:
+        deriva.main(["aceitar", "--saidas", str(pasta_f), "--entrada", str(entrada_ro), "--slugs", "woocommerce"])
+    except BaseException as erro_f:  # noqa: BLE001 - o que importa é o que escapou
+        escapou_f = erro_f
+    finally:
+        sys.stdout = stdout_original
+    checar(isinstance(escapou_f, BrokenPipeError) and "pasta de saídas" not in "".join(saida_f.escrito) and (pasta_f / ACEITES_NOME).exists(),
+           f"a saída padrão quebrada não vira erro de pasta (escapou={escapou_f!r}, escrito={''.join(saida_f.escrito)[:120]!r}, "
+           f"aceite gravado={(pasta_f / ACEITES_NOME).exists()})")
+
+    if os.geteuid() == 0:
+        print("SKIP: pasta sem escrita: o root escreve em qualquer pasta, e esta parte do teste não provaria nada")
+    else:
+        raiz_ro = pathlib.Path(tmp) / "raiz-ro"
+        existente = raiz_ro / "saidas"
+        existente.mkdir(parents=True)
+        existente.chmod(0o500)      # a pasta existe e não aceita escrita
+        raiz_ro.chmod(0o500)        # e a pasta-mãe também não: `nova/saidas` não pode ser criada
+        try:
+            checar_erro_de_pasta("a pasta de saídas sem escrita", existente, aceitar_cli(existente), "PermissionError")
+            checar_erro_de_pasta("a pasta de saídas que não existe, dentro de pasta sem escrita", raiz_ro / "nova" / "saidas",
+                                 aceitar_cli(raiz_ro / "nova" / "saidas"), "PermissionError")
+            checar(sorted(p.name for p in existente.iterdir()) == [] and not (raiz_ro / "nova").exists(),
+                   f"nada é criado nas pastas sem escrita: {sorted(p.name for p in existente.iterdir())} {(raiz_ro / 'nova').exists()}")
+        finally:
+            raiz_ro.chmod(0o755)
+            existente.chmod(0o755)
+        r = aceitar_cli(existente)
+        checar(r.returncode == 0 and (existente / ACEITES_NOME).exists(), f"controle: a mesma pasta, com escrita, conclui (rc={r.returncode}): {(r.stdout + r.stderr)[-200:]}")
+
+        # (d) o caso realista: a trava `.deriva-aceita.lock` é permanente e já existe (um aceite anterior a criou); o disco é remontado só
+        #     leitura DEPOIS. A trava abre (abrir arquivo que existe não pede escrita na pasta), e a falha vem da gravação do aceite novo.
+        #     O aceite anterior segue intacto e nenhum temporário fica. O controle prova a premissa: um pedido que já confere (não grava)
+        #     sai 0 na mesma pasta só leitura, e então o erro do pedido novo só pode ter vindo da gravação, não da trava.
+        pasta_d = pathlib.Path(tmp) / "saidas-d"
+        entrada_d = pathlib.Path(tmp) / "inv-d.json"
+        entrada_d.write_text(json.dumps({"plugins": [{"name": "megamenu", "status": "active", "version": "3.3.3", "update": "none", "update_version": "", "auto_update": "off"}]}))
+        r = aceitar_cli(pasta_d)
+        checar(r.returncode == 0 and (pasta_d / deriva.TRAVA).exists(), f"preparo (d): o primeiro aceite cria a trava e o aceite (rc={r.returncode}): {(r.stdout + r.stderr)[-200:]}")
+        aceite_antes = (pasta_d / ACEITES_NOME).read_text()
+        pasta_d.chmod(0o500)
+        try:
+            r = aceitar_cli(pasta_d)
+            checar(r.returncode == 0 and "já confere" in r.stdout, f"controle (d): o pedido que já confere não grava e sai 0 com a pasta só leitura (rc={r.returncode}): {(r.stdout + r.stderr)[-200:]}")
+            r = aceitar_cli(pasta_d, entrada_d, "megamenu")
+            checar_erro_de_pasta("a trava que já existia e a pasta que ficou só leitura", pasta_d, r, "PermissionError")
+            checar((pasta_d / ACEITES_NOME).read_text() == aceite_antes, "a falha da gravação não mexe no aceite anterior")
+            checar(sorted(p.name for p in pasta_d.iterdir()) == sorted([deriva.TRAVA, ACEITES_NOME]),
+                   f"a falha da gravação não deixa temporário: {sorted(p.name for p in pasta_d.iterdir())}")
+        finally:
+            pasta_d.chmod(0o755)
+        r = aceitar_cli(pasta_d, entrada_d, "megamenu")
+        checar(r.returncode == 0 and "megamenu" in json.loads((pasta_d / ACEITES_NOME).read_text())["aceites"],
+               f"controle (d): com escrita de volta, o mesmo pedido grava (rc={r.returncode}): {(r.stdout + r.stderr)[-200:]}")
 
 # --- no empate exato de data, o aceite (uma decisão humana) vence a aplicação ---
 with tempfile.TemporaryDirectory() as tmp:
