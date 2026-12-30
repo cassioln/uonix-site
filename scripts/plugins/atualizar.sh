@@ -38,7 +38,8 @@
 #
 #   atualizar.sh aplicar-producao --lock=ARQ --confirmacao='ATUALIZAR PROD <sha12>'
 #       Aplica em PRODUÇÃO as versões exatas de um lock verde do ensaio:
-#       valida o lock, sonda a janela SSH (na mesma conexão lê o código
+#       valida o lock, confere a biblioteca de SSH (sem ela, recusa com 30 antes
+#       de qualquer conexão), sonda a janela SSH (na mesma conexão lê o código
 #       gerenciado de produção, que tem de ser o que o ensaio exercitou; se
 #       não for, recusa antes do backup), faz backup do banco, envia o job
 #       (remoto-aplicar.sh) e o executa desacoplado da conexão, e roda o smoke
@@ -96,6 +97,33 @@ carregar_env() {
     source "${CHECKOUT}/.env"
     set +a
   fi
+}
+
+# As funções de scripts/lib/ssh-transport.sh que este script chama.
+TRANSPORTE_FUNCOES=(uonix_transport_ssh_once uonix_transport_close_master)
+
+# Imprime, uma por linha, as funções do transporte que faltam neste shell (nada: estão todas).
+transporte_faltando() {
+  local funcao
+  for funcao in "${TRANSPORTE_FUNCOES[@]}"; do
+    declare -F "$funcao" >/dev/null 2>&1 || printf '%s\n' "$funcao"
+  done
+}
+
+# A biblioteca de SSH entra no shell em que esta função roda, uma vez só, e a carga confere as funções acima: se faltar
+# alguma, o chamador recusa antes de qualquer mudança. Um `source` dentro de `$(...)` roda num subshell e a biblioteca não
+# chega ao shell pai (#510: saída 127 depois do backup do banco). Por isso quem usa o transporte chama esta função no
+# próprio shell, antes de qualquer `$(...)`; de dentro de uma substituição, o que a sonda faz é só conferir.
+carregar_transporte() {
+  local biblioteca="${ROOT_DIR}/scripts/lib/ssh-transport.sh" falta
+  [ -n "$(transporte_faltando)" ] || return 0
+  # O arquivo é conferido ANTES do source: no bash 3.2 do macOS, com `set -e`, o source de um arquivo que não existe derruba o
+  # shell (saída 1) sem passar pelo `||` abaixo, e a mensagem nunca aparece (medido).
+  [ -r "$biblioteca" ] || { echo "Erro: a biblioteca de SSH não existe ou não é legível: ${biblioteca}" >&2; return 1; }
+  # shellcheck source=scripts/lib/ssh-transport.sh
+  source "$biblioteca" || { echo "Erro: não consegui carregar a biblioteca de SSH (${biblioteca})." >&2; return 1; }
+  falta="$(transporte_faltando)"
+  [ -z "$falta" ] || { echo "Erro: a biblioteca de SSH não define ${falta//$'\n'/ }." >&2; return 1; }
 }
 
 # Roda um comando com limite de tempo real para as conexões SSH deste projeto.
@@ -169,8 +197,7 @@ ler_producao() {
 
   # Primeiro plano, sem retry: uma leitura, uma conexão (a Locaweb bloqueia
   # rajadas de conexões curtas), com limite de tempo real (com_vigia).
-  # shellcheck source=scripts/lib/ssh-transport.sh
-  source "${ROOT_DIR}/scripts/lib/ssh-transport.sh"
+  carregar_transporte || return 1
   local limite="${UONIX_PLUGINS_LIMITE_SSH:-150}" status=0
   bruto="$(com_vigia "$limite" uonix_transport_ssh_once prod "$remoto")" || status=$?
   uonix_transport_close_master prod
@@ -265,8 +292,7 @@ cmd_ensaiar() {
 }
 
 sondar_janela() {
-  # shellcheck source=scripts/lib/ssh-transport.sh
-  source "${ROOT_DIR}/scripts/lib/ssh-transport.sh"
+  carregar_transporte || return 1
   local saida
   saida="$(com_vigia "${UONIX_PLUGINS_LIMITE_SONDA:-30}" uonix_transport_ssh_once prod 'echo JANELA-ABERTA')" || true
   uonix_transport_close_master prod
@@ -283,8 +309,9 @@ montar_comando_sonda() {
 }
 
 sondar_janela_e_ler_codigo() {
-  # shellcheck source=scripts/lib/ssh-transport.sh
-  source "${ROOT_DIR}/scripts/lib/ssh-transport.sh"
+  # Roda dentro de `$(...)`: aqui a biblioteca não pode ser carregada (ver carregar_transporte). Só confere que o chamador já o fez.
+  [ -z "$(transporte_faltando)" ] \
+    || { echo "Erro: a biblioteca de SSH não está carregada; chame carregar_transporte no shell que usa a sonda." >&2; return 1; }
   local saida status=0 remoto
   remoto="$(montar_comando_sonda)" || return 1
   saida="$(com_vigia "${UONIX_PLUGINS_LIMITE_SONDA:-30}" uonix_transport_ssh_once prod "$remoto")" || status=$?
@@ -320,6 +347,8 @@ cmd_aplicar_producao() {
 
   carregar_env
   : "${LOCAWEB_ACCOUNT_ROOT:?Defina LOCAWEB_ACCOUNT_ROOT}" "${LOCAWEB_DOCUMENT_ROOT:?}" "${LOCAWEB_PHP_BIN:?}" "${LOCAWEB_WP_BIN:?}"
+  # Antes da sonda e do backup do banco: o job e o fechamento do master, lá embaixo, rodam neste shell e precisam das funções do transporte.
+  carregar_transporte || { echo "Erro: sem o transporte SSH não há como aplicar. Nada foi alterado." >&2; return 30; }
   echo "== sonda da janela SSH e leitura do código gerenciado de produção"
   local resposta
   resposta="$(sondar_janela_e_ler_codigo)" || true
@@ -504,8 +533,7 @@ cmd_estado_producao() {
   done
   case "$backup" in *[!A-Za-z0-9._-]*|.|..|*..*) echo "Erro: backup inválido" >&2; return 2 ;; esac
   carregar_env
-  # shellcheck source=scripts/lib/ssh-transport.sh
-  source "${ROOT_DIR}/scripts/lib/ssh-transport.sh"
+  carregar_transporte || return 1
   local raiz="${LOCAWEB_ACCOUNT_ROOT}/_uonix-deploy-backups"
   local remoto
   remoto="cd $(printf '%q' "$LOCAWEB_DOCUMENT_ROOT") || exit 1
