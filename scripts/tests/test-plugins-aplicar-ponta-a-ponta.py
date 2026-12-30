@@ -32,6 +32,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import types
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
@@ -354,6 +355,28 @@ def resumo(r: subprocess.CompletedProcess, estado: types.SimpleNamespace) -> str
     return f"rc={r.returncode}; marcos={marcos(estado)[0]}; stderr(fim)={curto(r.stderr)[-700:]!r}"
 
 
+ESPERA_ORFAO = 15.0  # segundos; só se paga quando o ambiente não recolhe órfãos
+
+
+def init_recolhe_orfaos(espera: float = ESPERA_ORFAO) -> bool:
+    """O job do "servidor" é órfão (`nohup` num subshell) e o comando remoto o espera com `kill -0`. Sem um PID 1 que recolha
+    órfãos, o job acabado vira zumbi, o `kill -0` o enxerga vivo e o cenário só acaba no tempo limite do `rodar`.
+    Mede isso com um órfão curto, antes de gastar esse tempo. Se não conseguir medir, não bloqueia (o cenário tem o próprio limite)."""
+    proc = subprocess.run(["bash", "-c", "( sleep 0.2 >/dev/null 2>&1 </dev/null & echo $! )"], capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL, timeout=30)
+    if proc.returncode != 0 or not proc.stdout.strip().isdigit():
+        return True
+    pid = int(proc.stdout.strip())
+    limite = time.monotonic() + espera
+    while time.monotonic() < limite:
+        try:
+            os.kill(pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return True  # sumiu; ou o número já é de outro usuário (o órfão deste teste seria nosso): foi recolhido e o PID reaproveitado
+        time.sleep(0.1)
+    return False
+
+
 ATUALIZAR_REL = "scripts/plugins/atualizar.sh"
 SHA_JOB_REAL = hashlib.sha256((RAIZ / "scripts" / "plugins" / "remoto-aplicar.sh").read_bytes()).hexdigest()
 
@@ -491,24 +514,31 @@ with tempfile.TemporaryDirectory() as t:
 
     # 3. Biblioteca de SSH sem a função, ou que nem carrega: recusa com 30 ANTES de qualquer conexão e do backup do banco
     #    (antes do #510 a falta só aparecia como 127, depois do dump gravado), dizendo o motivo, e não "janela fechada".
-    for nome, a, nomeada in (("biblioteca sem uonix_transport_ssh_once", arvore_sem_funcao, "uonix_transport_ssh_once"),
-                             ("biblioteca sem uonix_transport_close_master", arvore_sem_close, "uonix_transport_close_master"),
-                             ("biblioteca ausente", arvore_sem_lib, "scripts/lib/ssh-transport.sh")):
+    #    O `motivo` de cada caso é o texto que o operador lê. Na biblioteca ausente ele é o que fixa a conferência `[ -r ]` antes do
+    #    `source`: no bash 5 o `||` pega o erro de qualquer jeito (a saída é 30 com ou sem a conferência), e só a mensagem muda.
+    for nome, a, nomeada, motivo in (
+            ("biblioteca sem uonix_transport_ssh_once", arvore_sem_funcao, "uonix_transport_ssh_once", "não define"),
+            ("biblioteca sem uonix_transport_close_master", arvore_sem_close, "uonix_transport_close_master", "não define"),
+            ("biblioteca ausente", arvore_sem_lib, "scripts/lib/ssh-transport.sh", "não existe ou não é legível")):
         e = preparar_estado(tmp, "sem-" + re.sub(r"\W+", "-", nome))
         (e.dir / "resposta-job").write_text(resposta_job("0"))
         r = aplicar(a, e)
         mar, brutos = marcos(e)
         checar(r.returncode == 30, f"[{nome}] deveria sair 30: {resumo(r, e)}")
         checar(mar == [] and not (e.dir / "backup-args").exists(), f"[{nome}] nenhuma conexão, fechamento nem backup antes da recusa: {mar}")
-        checar("biblioteca de SSH" in r.stderr and nomeada in r.stderr and "Nada foi alterado" in r.stderr and "janela SSH" not in r.stderr,
-               f"[{nome}] a recusa deveria dizer que é a biblioteca, nomear o que falta ({nomeada}) e dizer que nada foi alterado: {curto(r.stderr)[-300:]!r}")
+        checar("biblioteca de SSH" in r.stderr and motivo in r.stderr and nomeada in r.stderr and "Nada foi alterado" in r.stderr
+               and "janela SSH" not in r.stderr,
+               f"[{nome}] a recusa deveria dizer que é a biblioteca, o motivo ({motivo}), o que falta ({nomeada}) e que nada foi alterado: "
+               f"{curto(r.stderr)[-300:]!r}")
         checar_sem_rede(e, nome)
 
-    # 4. As recusas anteriores à biblioteca continuam sem carregá-la: confirmação errada sai 30 e não toca no transporte.
+    # 4. As recusas anteriores à biblioteca continuam sem carregá-la: confirmação errada sai 30 e não toca no transporte. A mensagem
+    #    é conferida porque outra recusa com 30 (lock vencido ou inválido) também sai sem carregar nada, e não é esta.
     e = preparar_estado(tmp, "confirmacao-errada")
     r = aplicar(arvore, e, confirmacao="ATUALIZAR PROD errado")
-    checar(r.returncode == 30 and cargas(e) == 0 and marcos(e)[0] == [],
-           f"[confirmação errada] deveria sair 30 sem carregar a biblioteca nem abrir conexão (cargas={cargas(e)}): {resumo(r, e)}")
+    checar(r.returncode == 30 and cargas(e) == 0 and marcos(e)[0] == [] and "confirmação ausente ou errada" in r.stderr,
+           f"[confirmação errada] deveria sair 30, dizendo que a confirmação é a errada, sem carregar a biblioteca nem abrir conexão "
+           f"(cargas={cargas(e)}): {resumo(r, e)}")
 
     # 5. A carga: idempotente, e a sonda não carrega nada dentro de $(...) (o source ficaria no subshell, que foi o defeito).
     #    Cada roteiro trata o status à mão: o atualizar.sh liga `set -e` no shell que o carrega.
@@ -533,7 +563,7 @@ with tempfile.TemporaryDirectory() as t:
     checar(cargas(e) == 0 and "pai=sem-funcao" in r.stdout and "rc=0" not in r.stdout and "biblioteca de SSH" in r.stdout,
            f"[sonda] a sonda roda dentro de $(...) e não pode carregar a biblioteca (cargas={cargas(e)}): só recusa, dizendo que ela não está carregada: {r.stdout!r}")
     e = preparar_estado(tmp, "sonda-carregada")
-    # `sed -n 1p` e não `${saida%%$'\n'*}`: o `$'...'` dentro de `"${...}"` não se comporta igual no bash 3.2 (Mac) e no 5 (CI).
+    # Só a primeira linha da resposta da sonda: a que diz se a janela está aberta.
     roteiro = ('UONIX_ATUALIZAR_BIBLIOTECA=1 source "$0"; carregar_transporte; rc=0; saida="$(sondar_janela_e_ler_codigo)" || rc=$?; '
                'echo "rc=$rc"; printf "primeira=%s\\n" "$(printf "%s\\n" "$saida" | sed -n 1p)"')
     r = rodar(["bash", "-c", roteiro, atualizar], e)
@@ -622,34 +652,39 @@ with tempfile.TemporaryDirectory() as t:
     # 7. O servidor é uma pasta local e o job REAL roda por ela: o comando remoto que o Mac monta, o remoto-aplicar.sh que
     #    ele grava a partir do stdin, o log, o status e as versões. É o que nenhum teste executava fora de produção.
     #    O comando remoto espera o job com `kill -0`, e o job é órfão (nohup num subshell): o cenário só termina se o sistema
-    #    recolhe o órfão (o init do servidor, o do runner, o launchd do Mac). Onde ninguém recolhe, o job acabado vira zumbi,
-    #    o `kill -0` o enxerga vivo e o cenário estoura o tempo do `rodar`, com a saída do job já completa na mensagem.
-    e = preparar_estado(tmp, "servidor-local")
-    r = aplicar(arvore, e, extra_env={"FALSO_JOB": "executar"})
-    mar, brutos = marcos(e)
-    checar(r.returncode == 0 and mar == VERDE, f"[servidor local] o job real deveria aplicar o lock e sair 0: {resumo(r, e)} stdout={r.stdout[-300:]!r}")
-    reg = registro(e)
-    carimbo = reg.get("backup", "sem-backup")
-    bk = e.servidor / "conta" / "_uonix-deploy-backups" / carimbo
-    checar((bk / "aplicar.sh").exists() and hashlib.sha256((bk / "aplicar.sh").read_bytes()).hexdigest() == SHA_JOB_REAL,
-           "[servidor local] o comando remoto deveria gravar o remoto-aplicar.sh recebido pelo stdin em <backup>/aplicar.sh")
-    checar((bk / "aplicar.status").exists() and (bk / "aplicar.status").read_text().strip() == "0",
-           f"[servidor local] o job deveria gravar o status 0: {sorted(p.name for p in bk.glob('*'))}")
-    plugins = e.servidor / "public_html" / "wp-content" / "plugins"
-    checar((plugins / "google-site-kit" / "VERSION").read_text().strip() == "1.189.0"
-           and (plugins / "kadence-blocks" / "VERSION").read_text().strip() == "3.7.12.1",
-           "[servidor local] as versões do lock deveriam estar instaladas no servidor")
-    checar((bk / "plugin-google-site-kit.tar.gz").exists() and (bk / "plugin-kadence-blocks.tar.gz").exists(),
-           "[servidor local] o job deveria guardar a pasta de cada plugin antes de mudá-lo")
-    log_servidor = (bk / "aplicar.log").read_text() if (bk / "aplicar.log").exists() else ""
-    checar("@@VERSAO google-site-kit 1.189.0" in log_servidor and "@@VERSAO kadence-blocks 3.7.12.1" in log_servidor and "CONCLUÍDO" in log_servidor,
-           f"[servidor local] o log do job no servidor deveria trazer as versões finais e CONCLUÍDO: {log_servidor[-300:]!r}")
-    # O que o Mac guarda vem da conexão, e o `tail -f` do comando remoto não garante as últimas linhas (depende do tail): só o que é certo.
-    texto_log = (e.pasta / f"aplicar-{carimbo}.log").read_text() if (e.pasta / f"aplicar-{carimbo}.log").exists() else ""
-    checar("== job remoto pid=" in texto_log and "@@STATUS=0" in texto_log,
-           f"[servidor local] o log que o Mac guarda deveria trazer o pid do job e o status que o comando remoto lê do servidor: {texto_log[-200:]!r}")
-    checar(not (e.servidor / "public_html" / ".maintenance").exists(), "[servidor local] o site não pode ficar em manutenção")
-    checar_sem_rede(e, "servidor local")
+    #    recolhe o órfão. Medido: o Mac e o runner do CI recolhem; um contêiner cujo PID 1 não recolhe (o PID 1 era o próprio
+    #    python), não. Nele o job acabado vira zumbi, o `kill -0` o enxerga vivo e o cenário estouraria o tempo do `rodar`: por
+    #    isso o ambiente é medido antes (`init_recolhe_orfaos`), e sem recolhimento o teste falha na hora, dizendo o motivo.
+    if not init_recolhe_orfaos():
+        checar(False, f"[servidor local] este ambiente não recolhe processos órfãos: um órfão de 0,2 s ainda existia (zumbi) {ESPERA_ORFAO:g} s depois, "
+                      "e o job acabado ficaria igual, com o `kill -0` do comando remoto esperando para sempre. O cenário não foi executado.")
+    else:
+        e = preparar_estado(tmp, "servidor-local")
+        r = aplicar(arvore, e, extra_env={"FALSO_JOB": "executar"})
+        mar, brutos = marcos(e)
+        checar(r.returncode == 0 and mar == VERDE, f"[servidor local] o job real deveria aplicar o lock e sair 0: {resumo(r, e)} stdout={r.stdout[-300:]!r}")
+        reg = registro(e)
+        carimbo = reg.get("backup", "sem-backup")
+        bk = e.servidor / "conta" / "_uonix-deploy-backups" / carimbo
+        checar((bk / "aplicar.sh").exists() and hashlib.sha256((bk / "aplicar.sh").read_bytes()).hexdigest() == SHA_JOB_REAL,
+               "[servidor local] o comando remoto deveria gravar o remoto-aplicar.sh recebido pelo stdin em <backup>/aplicar.sh")
+        checar((bk / "aplicar.status").exists() and (bk / "aplicar.status").read_text().strip() == "0",
+               f"[servidor local] o job deveria gravar o status 0: {sorted(p.name for p in bk.glob('*'))}")
+        plugins = e.servidor / "public_html" / "wp-content" / "plugins"
+        checar((plugins / "google-site-kit" / "VERSION").read_text().strip() == "1.189.0"
+               and (plugins / "kadence-blocks" / "VERSION").read_text().strip() == "3.7.12.1",
+               "[servidor local] as versões do lock deveriam estar instaladas no servidor")
+        checar((bk / "plugin-google-site-kit.tar.gz").exists() and (bk / "plugin-kadence-blocks.tar.gz").exists(),
+               "[servidor local] o job deveria guardar a pasta de cada plugin antes de mudá-lo")
+        log_servidor = (bk / "aplicar.log").read_text() if (bk / "aplicar.log").exists() else ""
+        checar("@@VERSAO google-site-kit 1.189.0" in log_servidor and "@@VERSAO kadence-blocks 3.7.12.1" in log_servidor and "CONCLUÍDO" in log_servidor,
+               f"[servidor local] o log do job no servidor deveria trazer as versões finais e CONCLUÍDO: {log_servidor[-300:]!r}")
+        # O que o Mac guarda vem da conexão, e o `tail -f` do comando remoto não garante as últimas linhas (depende do tail): só o que é certo.
+        texto_log = (e.pasta / f"aplicar-{carimbo}.log").read_text() if (e.pasta / f"aplicar-{carimbo}.log").exists() else ""
+        checar("== job remoto pid=" in texto_log and "@@STATUS=0" in texto_log,
+               f"[servidor local] o log que o Mac guarda deveria trazer o pid do job e o status que o comando remoto lê do servidor: {texto_log[-200:]!r}")
+        checar(not (e.servidor / "public_html" / ".maintenance").exists(), "[servidor local] o site não pode ficar em manutenção")
+        checar_sem_rede(e, "servidor local")
 
 if falhas:
     print("FAIL:")
