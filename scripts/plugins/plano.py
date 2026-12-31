@@ -183,6 +183,9 @@ CABECALHO_PRE = re.compile(r"^[=#\[\s]*(?:v\.?\s*|version:?\s*|release\s+)?(\d+(
 # Data no formato dd.mm.aaaa não é versão ("25.09.2026 - Fixed XSS"). Só uma data
 # plausível: "1.2.1000" é versão de 3 partes (#425).
 DATA_COMO_VERSAO = re.compile(r"^(0?[1-9]|[12]\d|3[01])\.(0?[1-9]|1[0-2])\.(19|20)\d{2}$")
+# Uma linha só com D.D.DD pode ser data com ano de 2 dígitos ("25.09.26") ou título de versão ("3.10.11", "2.8.12"): o formato é o mesmo.
+# O corte (`trecho_changelog`) a lê como título quando a tupla não passa de `para`, e como data quando passa (#506). É uma heurística: uma
+# data D.M.YY com a tupla abaixo de `para` também é lida como título (#531; os casos em que isso erra estão fixados em test-plugins-ensaio.py).
 DATA_SOLTA = re.compile(r"^\s*\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\s*$")
 RISCO = re.compile(r"breaking|\bremoved\b|deprecat|database (update|migration)|requires php|drop(ped)? support", re.I)
 ORDEM_CAMADAS = {"acoplada": 0, "comum": 1, "critica": 2, "nucleo": 3}
@@ -277,8 +280,9 @@ def trecho_changelog(info: dict | None, de: str, para: str, so_para: bool = Fals
         # Linha que é cabeçalho marcado (=, #, [) pode ser longa (data e título);
         # linha comum só conta se for curta, para não confundir "1.2 compat" no meio.
         marcado = linha.lstrip()[:1] in {"=", "#", "["}
-        m = None if DATA_SOLTA.match(linha) else (CABECALHO.match(linha) or
-                                                  (CABECALHO_PRE.match(linha) if marcado else None))
+        m = CABECALHO.match(linha) or (CABECALHO_PRE.match(linha) if marcado else None)
+        if m and DATA_SOLTA.match(linha) and versao(m.group(1)) > versao(para):
+            m = None
         if m and DATA_COMO_VERSAO.match(m.group(1)):
             m = None
         if m and (marcado or len(linha) < 60):
