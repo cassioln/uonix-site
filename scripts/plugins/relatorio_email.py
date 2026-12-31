@@ -138,6 +138,8 @@ NOMES = {
     "user-role-editor": ("User Role Editor", "Permissões de usuários"),
     "was-this-article-helpful": ("Was This Article Helpful", "Avaliação de artigos"),
     "wp-super-cache": ("WP Super Cache", "Cache de páginas"),
+    "wp-reviews-plugin-for-google": ("Widgets for Google Reviews", "Avaliações do Google no site"),
+    "wordpress-importer": ("WordPress Importer", "Importação de conteúdo"),
 }
 
 

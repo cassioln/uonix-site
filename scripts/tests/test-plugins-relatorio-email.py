@@ -7,10 +7,12 @@ Sem rede: o SMTP é falso."""
 from __future__ import annotations
 
 import contextlib
+import html
 import io
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -538,6 +540,68 @@ with tempfile.TemporaryDirectory() as t:
     checar("Removed: legacy quote form" not in h and "Removed: legacy quote form" not in txt,
            "o filtro de segurança e risco do plano não pode aparecer como novidade")
     checar(rel.pagina_wporg("kadence", "tema") == "https://wordpress.org/themes/kadence/", "tema deveria apontar para /themes/")
+
+# 10d. #515: todo item que a esteira pode aplicar tem nome amigável. Sem ele o cliente lê o slug cru
+# ("wp-reviews-plugin-for-google") como texto do link, e nada falhava: o "plugin-sem-nome" acima só prova que o slug
+# é o plano B, não que os plugins reais tenham nome. Quem se aplica vem da política (`aplicacao` diferente de "nunca").
+POLITICA = json.loads((RAIZ / "ops" / "plugins" / "politica.json").read_text())
+
+
+def tem_nome_e_funcao(valor) -> bool:
+    """O que o relatório mostra é "Nome (função)": os dois campos têm de existir e ter texto."""
+    return isinstance(valor, (tuple, list)) and len(valor) == 2 and all(isinstance(x, str) and x.strip() for x in valor)
+
+
+def sem_nome_amigavel(politica: dict, nomes: dict) -> list[str]:
+    aplicam = {c for c, d in politica["camadas"].items() if d.get("aplicacao") != "nunca"}
+    return sorted(slug for chave in ("plugins", "temas", "nucleo") for slug, d in politica.get(chave, {}).items()
+                  if d.get("camada") in aplicam and not tem_nome_e_funcao(nomes.get(slug)))
+
+
+faltam = sem_nome_amigavel(POLITICA, rel.NOMES)
+checar(faltam == [], f"item que a esteira aplica sem nome e função em NOMES (o cliente leria o slug cru, #515): {faltam}")
+# controles: o guarda enxerga um nome que falta (independente do estado atual de NOMES), um nome ou uma função vazios, ignora camada
+# que nunca se aplica (kadence-child, twentytwentythree) e cobra a que se aplica
+sem_um = sem_nome_amigavel(POLITICA, {k: v for k, v in rel.NOMES.items() if k != "woocommerce"})
+checar(sem_um == sorted(set(faltam) | {"woocommerce"}), f"controle: tirar 'woocommerce' de NOMES deveria acrescentar só ele: {sem_um}")
+for slug_v, vazio in (("wordpress-importer", ("WordPress Importer", "")), ("wp-reviews-plugin-for-google", ("", "Avaliações")),
+                      ("wordpress-importer", ("  ", "Importação")), ("wordpress-importer", ("WordPress Importer",))):
+    com_vazio = sem_nome_amigavel(POLITICA, {**rel.NOMES, slug_v: vazio})
+    checar(com_vazio == [slug_v], f"controle: {slug_v} com {vazio!r} deveria ser cobrado, e só ele: {com_vazio}")
+mini = {"camadas": {"propria": {"aplicacao": "nunca"}, "comum": {"aplicacao": "lote"}},
+        "plugins": {"a": {"camada": "propria"}, "b": {"camada": "comum"}, "c": {"camada": "comum"}},
+        "temas": {}, "nucleo": {}}
+checar(sem_nome_amigavel(mini, {"b": ("B", "Função")}) == ["c"],
+       "controle: camada com aplicacao=nunca não exige nome, e a que se aplica exige")
+checar(sem_nome_amigavel(mini, {"b": ("B", "Função"), "c": ("C", "Função")}) == [],
+       "controle: com todos cadastrados, nada é cobrado (a camada 'nunca' continua de fora)")
+
+# o relatório com os dois plugins que faltavam: o nome no lugar do slug, e o link do wordpress.org (que leva o slug na URL) segue
+with tempfile.TemporaryDirectory() as t:
+    stamp = "plugins-20261229-195320"
+    pasta = pathlib.Path(t)
+    itens_n = [{"slug": "wp-reviews-plugin-for-google", "tipo": "plugin", "de": "15.1", "para": "15.2", "camada": "acoplada", "aplicacao": "lote"},
+               {"slug": "wordpress-importer", "tipo": "plugin", "de": "0.9.4", "para": "0.9.5", "camada": "comum", "aplicacao": "lote"}]
+    gravar_lock(pasta, {"itens": itens_n, "resultado": "verde", "fora": []}, sha12="515515515515")
+    (pasta / "plano.json").write_text(json.dumps({"itens": [
+        {"slug": "wp-reviews-plugin-for-google", "seguranca": False, "changelog": ["x"], "novidades": None},
+        {"slug": "wordpress-importer", "seguranca": False, "changelog": ["x"], "novidades": None}]}))
+    (pasta / f"aplicacao-{stamp}.json").write_text(json.dumps(
+        {"executado_em": "2026-12-29T19:59:47Z", "backup": stamp, "lock_sha12": "515515515515", "status_job": "0", "smoke_producao": "0"}))
+    (pasta / f"smoke-producao-{stamp}.json").write_text(json.dumps({"pagina /": {"ok": True, "detalhe": "http 200"}}))
+    log_n = "== versões finais\n@@VERSAO wp-reviews-plugin-for-google 15.2\n@@VERSAO wordpress-importer 0.9.5\nCONCLUÍDO\n@@STATUS=0\n"
+    cn = rel.montar(pasta, json.loads((pasta / f"aplicacao-{stamp}.json").read_text()), "0", log_n)
+    txt_n, h_n = rel.corpo_texto(cn), rel.corpo_html(cn)
+    # o que o cliente lê: sem as URLs (no texto) e sem as marcas e atributos (no HTML)
+    visivel_txt = re.sub(r"https?://\S+", " ", txt_n)
+    visivel_html = re.sub(r"https?://\S+", " ", html.unescape(re.sub(r"<[^>]+>", " ", h_n)))
+    checar(rel.para_cliente(cn) and all(i["situacao"] == "atualizado" for i in cn["itens"]),
+           "controle: o relatório de sucesso completo com os dois itens tem de ir ao cliente, com os dois atualizados")
+    for slug_n, nome_n in (("wp-reviews-plugin-for-google", "Widgets for Google Reviews"), ("wordpress-importer", "WordPress Importer")):
+        checar(nome_n in visivel_txt and nome_n in visivel_html, f"{nome_n} deveria aparecer no texto e no HTML do relatório")
+        checar(slug_n not in visivel_txt and slug_n not in visivel_html, f"{slug_n}: o cliente não pode ler o slug cru")
+        checar(f"https://wordpress.org/plugins/{slug_n}/" in txt_n and f'href="https://wordpress.org/plugins/{slug_n}/"' in h_n,
+               f"{slug_n}: o link para a página oficial (com o slug na URL) deveria seguir no texto e no HTML")
 
 # 11. roteamento: o cliente só recebe sucesso completo; o resto vai para o técnico
 with tempfile.TemporaryDirectory() as t:
