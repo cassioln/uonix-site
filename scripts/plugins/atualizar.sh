@@ -99,8 +99,13 @@ carregar_env() {
   fi
 }
 
-# As funções de scripts/lib/ssh-transport.sh que este script chama.
-TRANSPORTE_FUNCOES=(uonix_transport_ssh_once uonix_transport_close_master)
+# As funções de scripts/lib/ssh-transport.sh de que este script depende: as duas que ele chama, mais `uonix_transport_build_ssh_command`
+# (as duas a chamam primeiro, para montar o comando do ssh) e `uonix_env_canonical` (a que ela usa para resolver o ambiente, e que vem
+# do `source` da linha 6 da biblioteca, scripts/lib/environment-map.sh). Num checkout sem esse arquivo o resto da biblioteca carrega, as
+# duas que o script chama existem, e só a conferência de `uonix_env_canonical` acusa a biblioteca incompleta (#520).
+# Limite: as outras 19 funções que essas alcançam (as `uonix_env_*` de campo, por exemplo) não são conferidas. Um environment-map.sh
+# presente mas truncado depois de `uonix_env_canonical` passa por aqui (medido); o defeito tratado é o arquivo ausente.
+TRANSPORTE_FUNCOES=(uonix_transport_ssh_once uonix_transport_close_master uonix_transport_build_ssh_command uonix_env_canonical)
 
 # Imprime, uma por linha, as funções do transporte que faltam neste shell (nada: estão todas).
 transporte_faltando() {
@@ -115,13 +120,23 @@ transporte_faltando() {
 # chega ao shell pai (#510: saída 127 depois do backup do banco). Por isso quem usa o transporte chama esta função no
 # próprio shell, antes de qualquer `$(...)`; de dentro de uma substituição, o que a sonda faz é só conferir.
 carregar_transporte() {
-  local biblioteca="${ROOT_DIR}/scripts/lib/ssh-transport.sh" falta
+  local biblioteca="${ROOT_DIR}/scripts/lib/ssh-transport.sh" falta errexit=0 status=0
   [ -n "$(transporte_faltando)" ] || return 0
-  # O arquivo é conferido ANTES do source: no bash 3.2 do macOS, com `set -e`, o source de um arquivo que não existe derruba o
-  # shell (saída 1) sem passar pelo `||` abaixo, e a mensagem nunca aparece (medido).
+  # O arquivo é conferido ANTES do source, para a recusa dizer o que houve (ausente ou ilegível) em vez da mensagem nativa do bash.
   [ -r "$biblioteca" ] || { echo "Erro: a biblioteca de SSH não existe ou não é legível: ${biblioteca}" >&2; return 1; }
+  # O errexit fica desligado SÓ durante o source e volta como estava. Medido com a biblioteca real sem o environment-map.sh, que ela
+  # carrega por dentro (linha 6): no bash 3.2 do macOS, com `set -e`, o `source` de um arquivo que não existe derruba o shell com
+  # saída 1 mesmo dentro de `||` ou de `if`, antes da conferência abaixo, e o operador vê só a mensagem nativa do bash; no bash 5 o
+  # `||` do chamador suspende o errexit e a carga segue em silêncio, devolvendo 0. Sem o errexit, os dois bash fazem o mesmo:
+  # carregam o que der, e a conferência diz o que faltou. O estado é lido AQUI, no corpo da função: dentro de `$(...)` o `-e` vem
+  # sempre limpo e a leitura mentiria.
+  case $- in *e*) errexit=1 ;; esac
+  set +e
   # shellcheck source=scripts/lib/ssh-transport.sh
-  source "$biblioteca" || { echo "Erro: não consegui carregar a biblioteca de SSH (${biblioteca})." >&2; return 1; }
+  source "$biblioteca"
+  status=$?
+  if [ "$errexit" = 1 ]; then set -e; fi
+  [ "$status" -eq 0 ] || { echo "Erro: não consegui carregar a biblioteca de SSH (${biblioteca})." >&2; return 1; }
   falta="$(transporte_faltando)"
   [ -z "$falta" ] || { echo "Erro: a biblioteca de SSH não define ${falta//$'\n'/ }." >&2; return 1; }
 }

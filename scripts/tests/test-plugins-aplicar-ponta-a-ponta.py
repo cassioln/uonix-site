@@ -119,6 +119,9 @@ printf 'carga\n' >> "${FALSO_DIR:?FALSO_DIR indefinido}/cargas"
 
 falso_evento() { printf '%s\n' "$1" >> "${FALSO_DIR:?}/eventos"; }
 
+# O contrato do atualizar.sh também exige esta (a que o `source` aninhado da biblioteca real define): sem ela a carga recusa.
+uonix_env_canonical() { printf '%s\n' "$1"; }
+
 uonix_transport_build_ssh_command() {
   falso_evento "build $1"
   UONIX_TRANSPORT_REMOTE="falso@servidor-de-teste"
@@ -164,14 +167,35 @@ uonix_transport_close_master() {
 TRANSPORTE_SEM_SSH_ONCE = r'''#!/usr/bin/env bash
 # Transporte FALSO sem uonix_transport_ssh_once (teste do #510).
 printf 'carga\n' >> "${FALSO_DIR:?FALSO_DIR indefinido}/cargas"
+uonix_env_canonical() { printf '%s\n' "$1"; }
 uonix_transport_build_ssh_command() { UONIX_TRANSPORT_REMOTE="falso@servidor-de-teste"; }
 uonix_transport_close_master() { printf 'close_master %s\n' "$1" >> "${FALSO_DIR:?}/eventos"; return 0; }
 '''
 TRANSPORTE_SEM_CLOSE_MASTER = r'''#!/usr/bin/env bash
 # Transporte FALSO sem uonix_transport_close_master (teste do #510).
 printf 'carga\n' >> "${FALSO_DIR:?FALSO_DIR indefinido}/cargas"
+uonix_env_canonical() { printf '%s\n' "$1"; }
 uonix_transport_build_ssh_command() { UONIX_TRANSPORT_REMOTE="falso@servidor-de-teste"; }
 uonix_transport_ssh_once() { printf 'ssh_once sonda prod\n' >> "${FALSO_DIR:?}/eventos"; cat "${FALSO_DIR:?}/resposta-sonda"; }
+'''
+
+# As duas funções que o atualizar.sh chama existem, mas a que as duas usam primeiro (monta o comando do ssh) não (#520).
+TRANSPORTE_SEM_BUILD = r'''#!/usr/bin/env bash
+# Transporte FALSO sem uonix_transport_build_ssh_command (teste do #520).
+printf 'carga\n' >> "${FALSO_DIR:?FALSO_DIR indefinido}/cargas"
+uonix_env_canonical() { printf '%s\n' "$1"; }
+uonix_transport_ssh_once() { printf 'ssh_once sonda prod\n' >> "${FALSO_DIR:?}/eventos"; cat "${FALSO_DIR:?}/resposta-sonda"; }
+uonix_transport_close_master() { printf 'close_master %s\n' "$1" >> "${FALSO_DIR:?}/eventos"; return 0; }
+'''
+# Define tudo o que o contrato pede e mesmo assim falha ao carregar (a última linha devolve 1): a carga tem de recusar (#520).
+TRANSPORTE_CARGA_FALHA = r'''#!/usr/bin/env bash
+# Transporte FALSO que define as funções e termina com status 1 (teste do #520).
+printf 'carga\n' >> "${FALSO_DIR:?FALSO_DIR indefinido}/cargas"
+uonix_env_canonical() { printf '%s\n' "$1"; }
+uonix_transport_build_ssh_command() { UONIX_TRANSPORT_REMOTE="falso@servidor-de-teste"; }
+uonix_transport_ssh_once() { printf 'ssh_once sonda prod\n' >> "${FALSO_DIR:?}/eventos"; cat "${FALSO_DIR:?}/resposta-sonda"; }
+uonix_transport_close_master() { printf 'close_master %s\n' "$1" >> "${FALSO_DIR:?}/eventos"; return 0; }
+return 1
 '''
 
 BACKUP_FALSO = r'''#!/usr/bin/env bash
@@ -423,6 +447,11 @@ with tempfile.TemporaryDirectory() as t:
     arvore_sem_close = montar_arvore(tmp / "arvore-sem-close-master", TRANSPORTE_SEM_CLOSE_MASTER)
     arvore_sem_lib = montar_arvore(tmp / "arvore-sem-lib", None)
     arvore_real = montar_arvore(tmp / "arvore-real", None, biblioteca_real=True)
+    arvore_sem_build = montar_arvore(tmp / "arvore-sem-build", TRANSPORTE_SEM_BUILD)
+    arvore_carga_falha = montar_arvore(tmp / "arvore-carga-falha", TRANSPORTE_CARGA_FALHA)
+    # A biblioteca REAL de um checkout incompleto: falta o environment-map.sh que o ssh-transport.sh carrega na linha 6 (#520).
+    arvore_sem_mapa = montar_arvore(tmp / "arvore-sem-environment-map", None, biblioteca_real=True)
+    (arvore_sem_mapa / "scripts" / "lib" / "environment-map.sh").unlink()
     atualizar = str(arvore / ATUALIZAR_REL)
 
     VERDE = ["sonda", "close_master", "backup", "job", "close_master", "smoke"]
@@ -519,6 +548,7 @@ with tempfile.TemporaryDirectory() as t:
     for nome, a, nomeada, motivo in (
             ("biblioteca sem uonix_transport_ssh_once", arvore_sem_funcao, "uonix_transport_ssh_once", "não define"),
             ("biblioteca sem uonix_transport_close_master", arvore_sem_close, "uonix_transport_close_master", "não define"),
+            ("biblioteca sem uonix_transport_build_ssh_command", arvore_sem_build, "uonix_transport_build_ssh_command", "não define"),
             ("biblioteca ausente", arvore_sem_lib, "scripts/lib/ssh-transport.sh", "não existe ou não é legível")):
         e = preparar_estado(tmp, "sem-" + re.sub(r"\W+", "-", nome))
         (e.dir / "resposta-job").write_text(resposta_job("0"))
@@ -531,6 +561,21 @@ with tempfile.TemporaryDirectory() as t:
                f"[{nome}] a recusa deveria dizer que é a biblioteca, o motivo ({motivo}), o que falta ({nomeada}) e que nada foi alterado: "
                f"{curto(r.stderr)[-300:]!r}")
         checar_sem_rede(e, nome)
+
+    # 3b. A biblioteca REAL de um checkout incompleto (sem o environment-map.sh que ela carrega por dentro): as duas funções que o
+    #     atualizar.sh chama existem, e só a conferência de `uonix_env_canonical` acusa a falta. Antes do #520 o bash 5 seguia (o `source`
+    #     aninhado que falha é ignorado dentro de `carregar_transporte || ...`), a sonda saía 127 e a recusa dizia "janela SSH fechada?",
+    #     o motivo errado; e o bash 3.2 do Mac derrubava o shell na carga aninhada: saída 1, sem "Nada foi alterado". Nos dois: 30, a biblioteca.
+    e = preparar_estado(tmp, "sem-environment-map")
+    r = aplicar(arvore_sem_mapa, e)
+    mar, brutos = marcos(e)
+    checar(r.returncode == 30, f"[sem environment-map.sh] deveria sair 30, e não 1 (bash 3.2 derrubado na carga) nem outro código: {resumo(r, e)}")
+    checar(mar == [] and not (e.dir / "backup-args").exists(), f"[sem environment-map.sh] nenhuma conexão, fechamento nem backup antes da recusa: {mar}")
+    checar("biblioteca de SSH" in r.stderr and "não define" in r.stderr and "uonix_env_canonical" in r.stderr and "Nada foi alterado" in r.stderr
+           and "janela SSH" not in r.stderr,
+           f"[sem environment-map.sh] a recusa deveria dizer que é a biblioteca, que não define uonix_env_canonical e que nada foi alterado, e NÃO "
+           f"mandar olhar a janela SSH: {curto(r.stderr)[-400:]!r}")
+    checar_sem_rede(e, "sem environment-map.sh")
 
     # 4. As recusas anteriores à biblioteca continuam sem carregá-la: confirmação errada sai 30 e não toca no transporte. A mensagem
     #    é conferida porque outra recusa com 30 (lock vencido ou inválido) também sai sem carregar nada, e não é esta.
@@ -576,6 +621,48 @@ with tempfile.TemporaryDirectory() as t:
     checar("rc=0" in r.stdout and "pai=com-funcao" in r.stdout,
            f"[sondar_janela] chamada direto, carrega no shell em que roda e responde: {r.stdout!r} {r.stderr[-200:]!r}")
 
+    # 5a. A carga direta (sem o `aplicar-producao` em volta) com a biblioteca real sem environment-map.sh: o shell tem de SOBREVIVER à carga
+    #     (no bash 3.2 ele morria no `source` aninhado, e o `echo` abaixo nem rodava), devolver 1 e nomear o que falta. O errexit de quem
+    #     chamou volta como estava: o teste fica ligado aqui porque o atualizar.sh o liga ao ser carregado.
+    e = preparar_estado(tmp, "carga-sem-environment-map")
+    r = rodar(["bash", "-c", 'UONIX_ATUALIZAR_BIBLIOTECA=1 source "$0"; rc=0; carregar_transporte || rc=$?; echo "rc=$rc"; '
+               'case $- in *e*) echo "errexit=ligado";; *) echo "errexit=desligado";; esac', str(arvore_sem_mapa / ATUALIZAR_REL)], e)
+    checar("rc=1" in r.stdout and "uonix_env_canonical" in r.stderr and "não define" in r.stderr and "errexit=ligado" in r.stdout,
+           f"[carga sem environment-map.sh] o shell deveria sobreviver à carga, devolver 1, nomear uonix_env_canonical e manter o errexit ligado: "
+           f"rc={r.returncode} {r.stdout!r} {curto(r.stderr)[-300:]!r}")
+
+    # Chamada NUA, sem `||` nem `if`: o errexit está efetivo, e é o caso em que o bash 5 também derrubaria o shell dentro do `source`
+    # aninhado, antes da mensagem. A recusa tem de ser a mesma de quem chama com `||`: a mensagem sai, o shell termina com 1 (o `return 1`
+    # sob `set -e`) e o que vem depois da chamada não roda.
+    e = preparar_estado(tmp, "carga-sem-environment-map-nua")
+    r = rodar(["bash", "-c", 'UONIX_ATUALIZAR_BIBLIOTECA=1 source "$0"; carregar_transporte; echo "SEGUIU-DEPOIS-DA-RECUSA"',
+               str(arvore_sem_mapa / ATUALIZAR_REL)], e)
+    checar(r.returncode == 1 and "não define uonix_env_canonical" in r.stderr and "SEGUIU-DEPOIS-DA-RECUSA" not in r.stdout,
+           f"[carga nua sem environment-map.sh] sem `||`, a recusa deveria sair com a mensagem, terminar o shell com 1 e não seguir: "
+           f"rc={r.returncode} {r.stdout!r} {curto(r.stderr)[-300:]!r}")
+
+    e = preparar_estado(tmp, "carga-que-falha")
+    r = rodar(["bash", "-c", 'UONIX_ATUALIZAR_BIBLIOTECA=1 source "$0"; rc=0; carregar_transporte || rc=$?; echo "rc=$rc"',
+               str(arvore_carga_falha / ATUALIZAR_REL)], e)
+    checar("rc=1" in r.stdout and "não consegui carregar a biblioteca de SSH" in r.stderr and "não define" not in r.stderr,
+           f"[carga que falha] uma biblioteca que define tudo mas termina com status 1 deveria ser recusada como falha de carga, e não como falta de função: "
+           f"{r.stdout!r} {curto(r.stderr)[-300:]!r}")
+
+    # A carga não mexe no errexit de quem a chama: ligado continua ligado, desligado continua desligado (ela o desliga só durante o `source`).
+    #     A leitura é feita aqui, no corpo do roteiro: dentro de `$(...)` o -e vem sempre limpo e a leitura mentiria.
+    for antes, esperado in (("set -e", "ligado"), ("set +e", "desligado")):
+        e = preparar_estado(tmp, f"errexit-{esperado}")
+        r = rodar(["bash", "-c", f'UONIX_ATUALIZAR_BIBLIOTECA=1 source "$0"; {antes}; carregar_transporte; rc=$?; echo "rc=$rc"; '
+                   'case $- in *e*) echo "errexit=ligado";; *) echo "errexit=desligado";; esac', str(arvore_real / ATUALIZAR_REL)], e)
+        checar("rc=0" in r.stdout and f"errexit={esperado}" in r.stdout,
+               f"[errexit] a carga deveria deixar o errexit {esperado} (como estava antes dela): {r.stdout!r} {curto(r.stderr)[-200:]!r}")
+        # E ele continua EFETIVO (e não só aparente): um comando que falha depois derruba o shell antes do `echo`.
+        if esperado == "ligado":
+            r = rodar(["bash", "-c", 'UONIX_ATUALIZAR_BIBLIOTECA=1 source "$0"; carregar_transporte; false; echo "SEGUIU-COM-ERREXIT-PERDIDO"',
+                       str(arvore_real / ATUALIZAR_REL)], e)
+            checar(r.returncode == 1 and "SEGUIU-COM-ERREXIT-PERDIDO" not in r.stdout,
+                   f"[errexit] com o errexit ligado antes, um `false` depois da carga deveria derrubar o shell (rc=1): rc={r.returncode} {r.stdout!r}")
+
     # 5b. A biblioteca REAL tem o que o atualizar.sh chama (os falsos acima só valem se imitam o que existe de verdade), e o
     #     carregamento dela, sem credencial nem `.env`, só define funções: não abre conexão.
     #     Carregada de dentro de uma função, a biblioteca também tem de deixar as VARIÁVEIS dela no shell pai (um `declare` no topo dela viraria
@@ -584,8 +671,10 @@ with tempfile.TemporaryDirectory() as t:
     r = rodar(["bash", "-c", 'UONIX_ATUALIZAR_BIBLIOTECA=1 source "$0"; rc=0; carregar_transporte || rc=$?; echo "rc=$rc"; '
                'echo "tentativas=${UONIX_TRANSPORT_MAX_ATTEMPTS:-AUSENTE} espera=${UONIX_TRANSPORT_RETRY_DELAY:-AUSENTE} conteiner=${UONIX_LOCAL_APP_CONTAINER:-AUSENTE}"; '
                'declare -p UONIX_TRANSPORT_SSH >/dev/null 2>&1 && echo "vetor-ssh=presente" || echo "vetor-ssh=AUSENTE"; '
-               'declare -F uonix_transport_ssh_once uonix_transport_close_master uonix_transport_build_ssh_command', str(arvore_real / ATUALIZAR_REL)], e)
-    checar("rc=0" in r.stdout and all(n in r.stdout for n in ("uonix_transport_ssh_once", "uonix_transport_close_master", "uonix_transport_build_ssh_command")),
+               'declare -F uonix_transport_ssh_once uonix_transport_close_master uonix_transport_build_ssh_command uonix_env_canonical',
+               str(arvore_real / ATUALIZAR_REL)], e)
+    checar("rc=0" in r.stdout and all(n in r.stdout for n in ("uonix_transport_ssh_once", "uonix_transport_close_master", "uonix_transport_build_ssh_command",
+                                                              "uonix_env_canonical")),
            f"[biblioteca real] scripts/lib/ssh-transport.sh deveria carregar e definir as funções que o atualizar.sh chama: {r.stdout!r} {r.stderr[-300:]!r}")
     checar("tentativas=5 espera=10 conteiner=uonix-local-app" in r.stdout and "vetor-ssh=presente" in r.stdout,
            f"[biblioteca real] as variáveis da biblioteca deveriam sobreviver à carga feita dentro de uma função: {r.stdout!r}")
@@ -648,6 +737,14 @@ with tempfile.TemporaryDirectory() as t:
                and "leitura de produção falhou" not in r.stderr and "command not found" not in r.stderr and marcos(e)[0] == [],
                f"[{comando}, biblioteca sem a função] deveria recusar com 1, dizendo que é a biblioteca, sem conexão nem fechamento: {resumo(r, e)}")
         checar_sem_rede(e, f"{comando}, biblioteca sem a função")
+        # E com a biblioteca REAL sem o environment-map.sh (#520): a mesma recusa, nomeando o que falta.
+        e = preparar_estado(tmp, f"{comando}-sem-environment-map")
+        r = rodar(["bash", str(arvore_sem_mapa / ATUALIZAR_REL), comando], e)
+        checar(r.returncode == 1 and "biblioteca de SSH" in r.stderr and "uonix_env_canonical" in r.stderr
+               and "leitura de produção falhou" not in r.stderr and "command not found" not in r.stderr and marcos(e)[0] == [],
+               f"[{comando}, sem environment-map.sh] deveria recusar com 1, dizendo que é a biblioteca e que falta uonix_env_canonical, sem conexão: "
+               f"{resumo(r, e)}")
+        checar_sem_rede(e, f"{comando}, sem environment-map.sh")
 
     # 7. O servidor é uma pasta local e o job REAL roda por ela: o comando remoto que o Mac monta, o remoto-aplicar.sh que
     #    ele grava a partir do stdin, o log, o status e as versões. É o que nenhum teste executava fora de produção.
