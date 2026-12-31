@@ -184,7 +184,8 @@ CABECALHO_PRE = re.compile(r"^[=#\[\s]*(?:v\.?\s*|version:?\s*|release\s+)?(\d+(
 # plausível: "1.2.1000" é versão de 3 partes (#425).
 DATA_COMO_VERSAO = re.compile(r"^(0?[1-9]|[12]\d|3[01])\.(0?[1-9]|1[0-2])\.(19|20)\d{2}$")
 # Uma linha só com D.D.DD pode ser data com ano de 2 dígitos ("25.09.26") ou título de versão ("3.10.11", "2.8.12"): o formato é o mesmo.
-# O corte (`trecho_changelog`) a lê como título quando a tupla não passa de `para`, e como data quando passa (#506).
+# O corte (`trecho_changelog`) a lê como título quando a tupla não passa de `para`, e como data quando passa (#506). É uma heurística: uma
+# data D.M.YY com a tupla abaixo de `para` também é lida como título (#531; os casos em que isso erra estão fixados em test-plugins-ensaio.py).
 DATA_SOLTA = re.compile(r"^\s*\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\s*$")
 RISCO = re.compile(r"breaking|\bremoved\b|deprecat|database (update|migration)|requires php|drop(ped)? support", re.I)
 ORDEM_CAMADAS = {"acoplada": 0, "comum": 1, "critica": 2, "nucleo": 3}
