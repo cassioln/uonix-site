@@ -10,6 +10,13 @@ import vm from 'node:vm';
 import { prepararRuntime, abrirChromePipe } from '../plugins/ssh-painel-chrome.mjs';
 import { analisarTela, aguardarTela, lerTela, URL_PAINEL } from '../plugins/ssh-painel.mjs';
 
+// No macOS, tmpdir() é /var/folders/…, e /var é um symlink para /private/var. A guarda
+// pastaPrivada recusa qualquer componente do caminho que seja symlink, então as pastas de
+// teste nascem no caminho já resolvido. A guarda não muda: link de verdade (no último componente,
+// no meio do caminho e o tmpdir() cru do macOS) é recusado mais abaixo. Onde tmpdir() já é um
+// caminho real (Linux), realpathSync devolve o mesmo caminho e nada muda.
+const TMP_REAL = fs.realpathSync(tmpdir());
+
 const tela = status => ({ url: URL_PAINEL,
   texto: `Hospedagem\nuonix.com.br\nSSH\nStatus\n${status}\nDuração\n3 horas\nRenovação\nManual`,
   botoes: [status === 'Habilitado' ? 'Desabilitar' : 'Habilitar'], modal: null });
@@ -116,7 +123,7 @@ for (const endereco of [URL_PAINEL.replace('73381366', '123'), URL_PAINEL + '?ou
 }
 console.log('OK: identidade, estados e falha fechada da tela SSH');
 
-const tmp = fs.mkdtempSync(path.join(tmpdir(), 'ssh-painel-test-'));
+const tmp = fs.mkdtempSync(path.join(TMP_REAL, 'ssh-painel-test-'));
 try {
   const home = path.join(tmp, 'rocky');
   fs.mkdirSync(home, { mode: 0o700 });
@@ -144,6 +151,19 @@ try {
   const falso = path.join(tmp, 'symlink');
   fs.symlinkSync(home, falso);
   assert.throws(() => prepararRuntime(falso), /symlink/);
+  // Symlink no MEIO do caminho (é o caso do /var do macOS) também é recusado: a guarda confere
+  // todos os componentes, não só o último. `rocky` é um diretório real e privado, alcançado pela ponte.
+  const ponte = path.join(tmp, 'ponte');
+  fs.symlinkSync(tmp, ponte);
+  assert.throws(() => prepararRuntime(path.join(ponte, 'rocky')), /symlink/);
+  // O tmpdir() cru do macOS (/var/folders/…) é exatamente esse caso: passa por /var, que é link.
+  // Foi o que quebrou estes testes, e a guarda está certa em recusá-lo. Onde tmpdir() já é real
+  // (Linux), não há link aqui para recusar, e a ponte acima cobre o caso portável.
+  if (path.resolve(tmpdir()) !== TMP_REAL) {
+    const viaTmpdirCru = fs.mkdtempSync(path.join(tmpdir(), 'ssh-painel-tmpdir-cru-'));
+    try { assert.throws(() => prepararRuntime(viaTmpdirCru), /symlink/); }
+    finally { fs.rmSync(viaTmpdirCru, { recursive: true, force: true }); }
+  }
   const invasora = prepararRuntime(home);
   const lock = path.join(invasora.base, 'execucao.lock');
   const original = fs.readdirSync(lock)[0];
@@ -177,7 +197,7 @@ const servidor = http.createServer((req, res) => {
 });
 await new Promise(r => servidor.listen(0, '127.0.0.1', r));
 const url = `http://127.0.0.1:${servidor.address().port}`;
-const tmpChrome = fs.mkdtempSync(path.join(tmpdir(), 'ssh-painel-chrome-'));
+const tmpChrome = fs.mkdtempSync(path.join(TMP_REAL, 'ssh-painel-chrome-'));
 let rt, chrome;
 try {
   rt = prepararRuntime(tmpChrome);
@@ -229,7 +249,7 @@ const cli = spawnSync(process.execPath, ['scripts/plugins/ssh-painel.mjs', '--he
 assert.equal(cli.status, 0);
 assert.match(cli.stdout, /login.*status/s, 'a CLI precisa oferecer preparo e leitura independente');
 
-const pastaFilhos = fs.mkdtempSync(path.join(tmpdir(), 'ssh-filhos-'));
+const pastaFilhos = fs.mkdtempSync(path.join(TMP_REAL, 'ssh-filhos-'));
 const pidFile = path.join(pastaFilhos, 'filho.pid');
 const wrapper = path.join(pastaFilhos, 'chrome-falso');
 const fixtureFilhos = path.resolve('scripts/tests/fixtures/ssh-chrome-processo.mjs');
@@ -250,7 +270,7 @@ try {
   fs.rmSync(pastaFilhos, { recursive: true, force: true });
 }
 
-const pastaFalha = fs.mkdtempSync(path.join(tmpdir(), 'ssh-launch-falha-'));
+const pastaFalha = fs.mkdtempSync(path.join(TMP_REAL, 'ssh-launch-falha-'));
 const pidFalha = path.join(pastaFalha, 'filho.pid');
 const wrapperFalha = path.join(pastaFalha, 'chrome-falso');
 fs.writeFileSync(wrapperFalha, `#!/bin/sh\nexec ${shell(process.execPath)} ${shell(fixtureFilhos)} ${shell(pidFalha)} falhar-abertura\n`, { mode: 0o700 });
@@ -268,7 +288,7 @@ try {
 }
 
 for (const modo of ['aba-recusada', 'inventario-invalido', 'aba-pendente']) {
-  const pasta = fs.mkdtempSync(path.join(tmpdir(), 'ssh-abas-recusadas-'));
+  const pasta = fs.mkdtempSync(path.join(TMP_REAL, 'ssh-abas-recusadas-'));
   const pid = path.join(pasta, 'filho.pid');
   const wrapper = path.join(pasta, 'chrome-falso');
   fs.writeFileSync(wrapper, `#!/bin/sh\nexec ${shell(process.execPath)} ${shell(fixtureFilhos)} ${shell(pid)} ${modo}\n`, { mode: 0o700 });

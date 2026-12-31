@@ -10,6 +10,11 @@ import { spawnSync } from 'node:child_process';
 import { prepararRuntime, abrirChromePipe } from '../plugins/ssh-painel-chrome.mjs';
 import { URL_PAINEL, sondarSSH } from '../plugins/ssh-painel.mjs';
 import { habilitarJanela, expressaoHabilitar, aguardarConfirmacao, recarregarPainel, CONFIRMACAO } from '../plugins/ssh-abertura.mjs';
+// No macOS, tmpdir() é /var/folders/…, e /var é um symlink para /private/var. A guarda
+// pastaPrivada recusa qualquer componente do caminho que seja symlink, então as pastas de
+// teste nascem no caminho já resolvido. A guarda não muda (o teste dela está no do painel). Onde
+// tmpdir() já é um caminho real (Linux), realpathSync devolve o mesmo caminho e nada muda.
+const TMP_REAL = fs.realpathSync(tmpdir());
 let leituraConfirmacao = 0;
 await aguardarConfirmacao({ avaliar: async () => ({ url: URL_PAINEL,
   texto: `uonix.com.br\nStatus\n${leituraConfirmacao++ ? 'Habilitado' : 'Desabilitado'}`,
@@ -34,7 +39,7 @@ for (const fase of ['abrir', 'confirmar']) {
   assert.equal(acessos, 0, 'ação valida URL antes de DOM e clique no mesmo turno');
 }
 assert.throws(() => expressaoHabilitar('desabilitar'), /fase/);
-const pasta = fs.mkdtempSync(path.join(tmpdir(), 'ssh-abertura-'));
+const pasta = fs.mkdtempSync(path.join(TMP_REAL, 'ssh-abertura-'));
 try {
   const fixture = (aberto = false) => {
     const chamadas = []; let modal = false;
@@ -109,7 +114,7 @@ try {
   console.log('OK: autorização, já habilitado sem clique, tentativa única, reload/sonda e falha pendente');
 } finally { fs.rmSync(pasta, { recursive: true, force: true }); }
 
-const pastaSonda = fs.mkdtempSync(path.join(tmpdir(), 'ssh-sonda-fixture-'));
+const pastaSonda = fs.mkdtempSync(path.join(TMP_REAL, 'ssh-sonda-fixture-'));
 try {
   const pid = path.join(pastaSonda, 'filho.pid');
   const script = path.join(pastaSonda, 'pendente.sh');
@@ -135,7 +140,7 @@ const servidor = http.createServer((req, res) => res.end(`<!doctype html><body>
 </body>`));
 await new Promise(r => servidor.listen(0, '127.0.0.1', r));
 const origem = `http://127.0.0.1:${servidor.address().port}`;
-const pastaChrome = fs.mkdtempSync(path.join(tmpdir(), 'ssh-abertura-browser-'));
+const pastaChrome = fs.mkdtempSync(path.join(TMP_REAL, 'ssh-abertura-browser-'));
 let rt, chrome;
 try {
   rt = prepararRuntime(pastaChrome); chrome = await abrirChromePipe(rt);
