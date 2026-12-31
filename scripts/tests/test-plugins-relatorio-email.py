@@ -564,6 +564,9 @@ checar(faltam == [], f"item que a esteira aplica sem nome e função em NOMES (o
 # que nunca se aplica (kadence-child, twentytwentythree) e cobra a que se aplica
 sem_um = sem_nome_amigavel(POLITICA, {k: v for k, v in rel.NOMES.items() if k != "woocommerce"})
 checar(sem_um == sorted(set(faltam) | {"woocommerce"}), f"controle: tirar 'woocommerce' de NOMES deveria acrescentar só ele: {sem_um}")
+# o tema (kadence) e o núcleo (wordpress) também são cobrados: sem este controle o guarda podia perder uma das duas seções e seguir verde
+sem_tn = sem_nome_amigavel(POLITICA, {k: v for k, v in rel.NOMES.items() if k not in ("kadence", "wordpress")})
+checar(sem_tn == sorted(set(faltam) | {"kadence", "wordpress"}), f"controle: o tema e o núcleo também são cobrados: {sem_tn}")
 for slug_v, vazio in (("wordpress-importer", ("WordPress Importer", "")), ("wp-reviews-plugin-for-google", ("", "Avaliações")),
                       ("wordpress-importer", ("  ", "Importação")), ("wordpress-importer", ("WordPress Importer",))):
     com_vazio = sem_nome_amigavel(POLITICA, {**rel.NOMES, slug_v: vazio})
@@ -597,9 +600,14 @@ with tempfile.TemporaryDirectory() as t:
     visivel_html = re.sub(r"https?://\S+", " ", html.unescape(re.sub(r"<[^>]+>", " ", h_n)))
     checar(rel.para_cliente(cn) and all(i["situacao"] == "atualizado" for i in cn["itens"]),
            "controle: o relatório de sucesso completo com os dois itens tem de ir ao cliente, com os dois atualizados")
+    # cada slug leva o nome certo: não basta o nome aparecer em algum lugar (dois nomes trocados entre si passariam)
+    checar({i["slug"]: i["nome"] for i in cn["itens"]} == {"wp-reviews-plugin-for-google": "Widgets for Google Reviews", "wordpress-importer": "WordPress Importer"},
+           f"cada slug tem de levar o nome certo: {[(i['slug'], i['nome']) for i in cn['itens']]}")
     for slug_n, nome_n in (("wp-reviews-plugin-for-google", "Widgets for Google Reviews"), ("wordpress-importer", "WordPress Importer")):
         checar(nome_n in visivel_txt and nome_n in visivel_html, f"{nome_n} deveria aparecer no texto e no HTML do relatório")
         checar(slug_n not in visivel_txt and slug_n not in visivel_html, f"{slug_n}: o cliente não pode ler o slug cru")
+        # a derivação acima descarta os atributos; fora de um href o slug não pode aparecer em lugar nenhum do HTML (title, alt, data-*)
+        checar(slug_n not in re.sub(r'href="[^"]*"', "", h_n), f"{slug_n}: fora de um href o slug não pode aparecer no HTML (title, alt, texto)")
         checar(f"https://wordpress.org/plugins/{slug_n}/" in txt_n and f'href="https://wordpress.org/plugins/{slug_n}/"' in h_n,
                f"{slug_n}: o link para a página oficial (com o slug na URL) deveria seguir no texto e no HTML")
 
