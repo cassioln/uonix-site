@@ -467,6 +467,9 @@ jobs:
       - name: Test plugins production apply end to end (fake SSH transport)
         run: python3 scripts/tests/test-plugins-aplicar-ponta-a-ponta.py
 
+      - name: Test plugins SSH watchdog (com_vigia kills a hung ssh)
+        run: python3 scripts/tests/test-plugins-vigia.py
+
       - name: Test plugins production apply (remote job)
         run: bash scripts/tests/test-plugins-remoto-aplicar.sh
 
