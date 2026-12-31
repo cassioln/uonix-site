@@ -403,6 +403,71 @@ for nome, texto, esperado in (
     seg = None if trecho is None else any(plano.SEGURANCA.search(l) for l in trecho)
     checar(seg == esperado, f"changelog [{nome}]: segurança={seg}, esperado {esperado} ({trecho})")
 
+# #506: um título de versão sozinho na linha ("3.10.11", "2.8.12") tem o formato de uma data solta ("25.09.26") e o DATA_SOLTA o descartava.
+# A seção da versão anterior seguia aberta e engolia a seguinte: a linha de segurança de uma versão que o site já roda virava segurança da
+# versão nova (e dispensava a quarentena), ou o título da versão nova sumia e o trecho dava None. Quem decide é a versão alvo: um título
+# não passa de `para`, e uma data solta tem dia, mês ou ano acima dela. Os dois recortes são o changelog público de 2026-12-31, sem edição.
+FIXTURES_CL = RAIZ / "scripts" / "tests" / "fixtures" / "changelog-publico"
+texto_mm = (FIXTURES_CL / "megamenu-3.11.html").read_text(encoding="utf-8")
+texto_lc = (FIXTURES_CL / "loco-translate-2.8.12.html").read_text(encoding="utf-8")
+
+
+def tem_seg(trecho):
+    return None if trecho is None else any(plano.SEGURANCA.search(l) for l in trecho)
+
+
+info_mm = api("3.11", "2026-10-06", texto_mm)
+trecho_506 = plano.trecho_changelog(info_mm, "3.10.11", "3.11")
+checar(trecho_506 is not None and len(trecho_506) == 9 and tem_seg(trecho_506) is False and "3.10.11" not in trecho_506,
+       f"megamenu 3.10.11 -> 3.11: 9 linhas, todas da 3.11, sem o XSS da 3.10.11 (a que o site já roda): {trecho_506 and len(trecho_506)} linhas, segurança={tem_seg(trecho_506)}")
+nov_506 = plano.trecho_changelog(info_mm, "3.10.11", "3.11", so_para=True, por_item=True)
+checar(nov_506 is not None and len(nov_506) == 7 and nov_506[0].startswith("New: megamenu_enqueue_dashicons") and tem_seg(nov_506) is False,
+       f"megamenu: as 7 novidades da 3.11, nenhuma da 3.10.11: {nov_506 and len(nov_506)} itens")
+# o par oposto, no mesmo changelog: com a 3.10.10 em produção a 3.10.11 ENTRA no intervalo, e o XSS dela é segurança desta atualização
+checar(tem_seg(plano.trecho_changelog(info_mm, "3.10.10", "3.11")) is True, "megamenu 3.10.10 -> 3.11: o XSS da 3.10.11 entra no intervalo")
+trecho_506 = plano.trecho_changelog(info_mm, "3.10.8", "3.10.11")
+checar(trecho_506 is not None and len(trecho_506) == 18 and tem_seg(trecho_506) is True and "3.10.10" not in trecho_506,
+       f"megamenu 3.10.8 -> 3.10.11 (ciclo de 30/11): as 3 versões do intervalo, com o XSS: {trecho_506 and len(trecho_506)} linhas, segurança={tem_seg(trecho_506)}")
+info_lc = api("2.8.12", "2026-10-06", texto_lc)
+trecho_506 = plano.trecho_changelog(info_lc, "2.8.11", "2.8.12")
+checar(trecho_506 is not None and len(trecho_506) == 5 and "2.8.12" not in trecho_506 and "2.8.11" not in trecho_506,
+       f"loco-translate 2.8.11 -> 2.8.12: com os dois títulos soltos o trecho dava None: {trecho_506}")
+nov_506 = plano.trecho_changelog(info_lc, "2.8.11", "2.8.12", so_para=True, por_item=True)
+checar(nov_506 is not None and len(nov_506) == 3 and nov_506[0].startswith("Nonce refresh"), f"loco-translate: as 3 novidades da 2.8.12: {nov_506}")
+trecho_506 = plano.trecho_changelog(info_lc, "2.8.10", "2.8.12")
+checar(trecho_506 is not None and len(trecho_506) == 8, f"loco-translate 2.8.10 -> 2.8.12: as duas versões: {trecho_506 and len(trecho_506)} linhas")
+
+for nome, texto, de, para, por_tag, so_nova in (
+    ("título intermediário solto não vira texto",
+     "<h4>= 1.2.15 =</h4><p>Security: fix</p><h4>1.2.14</h4><p>Fix a</p><h4>= 1.2.12 =</h4><p>old</p>", "1.2.12", "1.2.15",
+     ["Security: fix", "Fix a"], ["Security: fix"]),
+    ("a segurança da versão que o site já roda não é da nova",
+     "<h4>= 1.2.15 =</h4><p>Fix a</p><h4>1.2.14</h4><p>Security: Fix XSS</p><h4>= 1.2.12 =</h4><p>old</p>", "1.2.14", "1.2.15",
+     ["Fix a"], ["Fix a"]),
+    ("`de` ausente do changelog: o título abaixo dele fecha a seção",
+     "<h4>= 1.2.15 =</h4><p>Fix a</p><h4>1.2.14</h4><p>Fix b</p><h4>1.2.12</h4><p>old</p>", "1.2.13", "1.2.15",
+     ["Fix a", "Fix b"], ["Fix a"]),
+    ("data solta com ano de 2 dígitos continua data",
+     "<h4>= 1.2.5 =</h4><p>25.09.26</p><p>Security: fix</p><h4>= 1.2.3 =</h4><p>old</p>", "1.2.3", "1.2.5",
+     ["25.09.26", "Security: fix"], ["25.09.26", "Security: fix"]),
+):
+    obtido = plano.trecho_changelog(cl(texto), de, para)
+    checar(obtido == por_tag, f"#506 [{nome}]: pelo corte por tag deu {obtido}, esperado {por_tag}")
+    for rotulo, kw in (("só a versão nova", dict(so_para=True)), ("por item", dict(so_para=True, por_item=True))):
+        obtido = plano.trecho_changelog(cl(texto), de, para, **kw)
+        checar(obtido == so_nova, f"#506 [{nome}]: {rotulo} deu {obtido}, esperado {so_nova}")
+
+# o efeito no plano: a 3.11 do megamenu (camada crítica, quarentena de 7 dias) não herda a segurança da 3.10.11; a 3.10.11, no ciclo em que
+# o site estava na 3.10.8, traz o XSS e dispensa a quarentena (antes do conserto o falso rótulo ia para a 3.11, e a 3.10.11 ficava sem ele)
+plano_mm = plano.planejar({"plugins": [item("megamenu", "3.10.11", "3.11")]}, POLITICA, {"megamenu": info_mm}, HOJE, set(), set())
+checar(not plano_mm["itens"] and "quarentena: lançada há 1 de 7" in plano_mm["fora"][0]["motivo"],
+       f"megamenu 3.11 não tem segurança própria e deveria cumprir a quarentena: {plano_mm}")
+so_3_10_11 = "<h4>3.10.11</h4>" + texto_mm.split("<h4>3.10.11</h4>", 1)[1]
+plano_mm = plano.planejar({"plugins": [item("megamenu", "3.10.8", "3.10.11")]}, POLITICA, {"megamenu": api("3.10.11", "2026-10-06", so_3_10_11)},
+                      HOJE, set(), set())
+checar([(i["slug"], i["seguranca"], i["quarentena"]) for i in plano_mm["itens"]] == [("megamenu", True, "dispensada (segurança)")],
+       f"megamenu 3.10.8 -> 3.10.11 traz o XSS e deveria dispensar a quarentena: {plano_mm}")
+
 
 # --------------------------------------------------------------------------- #
 # 3. executar() com ambiente falso

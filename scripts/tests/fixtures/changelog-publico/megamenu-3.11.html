@@ -1,0 +1,44 @@
+<h4>3.11</h4>
+<ul>
+<li>New: <code>megamenu_enqueue_dashicons</code> filter. Return false to stop Dashicons being loaded on the front end when your menus do not use them (the Dashicons tab remains available in the icon pickers)</li>
+<li>Change: New menu themes now use Flex CSS and default to SVG arrows and an SVG close icon, and new Menu Toggle blocks default to SVG hamburger and close icons, so they do not require the Dashicons font. Existing themes are unchanged</li>
+<li>Change: New installations (3.11 onwards) &#8211; the Default menu theme uses Flex CSS, SVG arrows and an SVG close icon. Existing installations keep their current Default theme settings</li>
+<li>Change: Flex CSS is no longer marked as testing only, and the option is now shown in the theme editor on all installations (previously hidden on sites first installed before 3.6)</li>
+<li>Fix: PHP fatal error &#8220;strlen(): Argument #1 ($string) must be of type string, array given&#8221; in 3.10.11 when a theme or plugin registers a menu location with a non-string name</li>
+<li>Fix: Mobile toggle icon displayed below the toggle text in themes that style button::before / button::after (e.g. Varia based WordPress.com themes such as Barnsbury)</li>
+<li>Fix: Accessibility &#8211; accordion menus (Pro): an expanded sub menu collapsed when its parent item received keyboard focus</li>
+</ul>
+<h4>3.10.11</h4>
+<ul>
+<li>Security: Fix a cross site scripting (XSS) vulnerability. The &#8220;Mobile Force Width&#8221; and &#8220;Panel Width&#8221; selectors were read from the menu&#8217;s data attributes and passed to jQuery, which could create HTML elements from them. They are now only ever used to look up existing elements on the page</li>
+<li>Fix: Menu locations registered with capital letters (e.g. &#8220;MegaMenu&#8221;) showed &#8220;Could not load location settings&#8221; when opening their settings, and did not render in the Bricks, Breakdance and Divi Max Mega Menu elements</li>
+<li>Fix: Mega menu grid &#8211; reducing a row&#8217;s columns below the width of a column inside it caused the column to overflow the sub menu on the front end. Columns are now limited to the width of their row</li>
+<li>Fix: Mega menu grid &#8211; reducing a row&#8217;s columns now shrinks any column that is wider than the row, and a column can no longer be expanded beyond the row&#8217;s width</li>
+<li>Fix: Mega menu grid &#8211; columns that do not fit onto a single line now wrap onto the next line in the menu item settings, matching the front end</li>
+<li>Fix: Mega menu grid &#8211; &#8220;Hide on desktop&#8221; had no effect on a column unless &#8220;Hide on mobile&#8221; had also been saved for that column</li>
+<li>Fix: Accessibility &#8211; the off canvas mobile menu (role=&#8221;dialog&#8221;) had no accessible name. It is now labelled with the menu location&#8217;s name</li>
+</ul>
+<h4>3.10.10</h4>
+<ul>
+<li>Fix: Menu item settings &#8211; HTML typed into a code editor (e.g. Max Mega Menu Pro&#8217;s HTML replacement) was not saved by the footer Save button, which also stayed disabled while typing</li>
+<li>Fix: Saving a tab in the menu item settings no longer strips backslashes from the item&#8217;s other saved settings (e.g. an HTML replacement)</li>
+</ul>
+<h4>3.10.9</h4>
+<ul>
+<li>Improvement: Updated plugin icon in the admin menu and on the settings pages</li>
+<li>Improvement: WordPress 7.2 &#8211; use an outlined admin menu icon, and icons from the WordPress icon library throughout the plugin&#8217;s admin screens, to match the new WordPress admin icons</li>
+<li>Improvement: Menu item settings &#8211; a single Save button in a footer bar at the bottom of the dialog saves every tab, showing &#8220;Saving…&#8221; and then &#8220;Saved&#8221;</li>
+<li>Improvement: Menu location block &#8211; support wide and full width alignment</li>
+<li>Fix: Items within a mega menu with &#8220;Disable Link&#8221; enabled no longer show hover styling or a pointer cursor, as clicking them does nothing. Disabled items that open a tab or collapse their children keep the hover styling and pointer cursor</li>
+<li>Fix: Mega menu grid &#8211; an item dragged into another column was placed below that column&#8217;s &#8220;+&#8221; (add widget) button</li>
+<li>Fix: Menu item icon position &#8220;Top&#8221; and &#8220;Right&#8221; had no effect when the &#8220;Use Flex CSS&#8221; theme option was enabled</li>
+<li>Fix: Flex CSS &#8211; right aligned menu items lost their alignment when the first right aligned item was set to &#8220;Hide item on desktop&#8221;</li>
+<li>Fix: Sticky menu &#8211; when &#8220;Panel Width (Outer)&#8221; was set to a selector (e.g. &#8220;.container&#8221;) and the sticky &#8220;Expand Background&#8221; option was enabled, mega menu panels lined up with the left edge of the browser window once the menu became stuck, instead of with the selected element</li>
+</ul>
+<h4>3.10.8</h4>
+<ul>
+<li>Improvement: Serve minified frontend JS (maxmegamenu.min.js) for a smaller page-load footprint</li>
+<li>Fix: Reactivate save buttons when toggle bar blocks are dragged/reordered</li>
+<li>Fix: HTML mobile toggle block was stripping all HTML tags on save</li>
+<li>Fix: Guard nav_menu_locations cache invalidation to genuine save contexts</li>
+</ul>
