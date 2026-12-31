@@ -146,12 +146,23 @@ carregar_transporte() {
 # Um alarme no processo pai não basta: o ssh filho manteria o stdout aberto e
 # o chamador esperaria por ele. O cão de guarda mata os ssh que usam o diretório
 # de sockets do transporte, ou seja, só os deste projeto.
+# O padrão do pkill termina em barra, como o ControlPath do transporte (`${diretório%/}/uonix-%C`): sem ela, `<sockets>`
+# casaria também um processo de `<sockets>-outro/` (medido, #521).
+# Quando o comando acaba antes do limite, o `kill` no subshell sozinho deixava o `sleep <limite>` dele vivo (até 1800 s por
+# chamada do job; medido nos bash 3.2 e 5.2): o subshell trata o TERM matando o próprio `sleep` e sai com 0. `kill -- -PID`
+# (grupo) não serve sem job control: o subshell não é líder de grupo, o `kill` falha em silêncio e o vigia dispara tarde.
 # Uso: com_vigia SEGUNDOS comando [args...]; devolve o status do comando.
 com_vigia() {
   local limite="$1" vigia status=0
   shift
   local sockets="${UONIX_SSH_CONTROL_DIR:-${RUNNER_TEMP:-/tmp/uonix-ssh-${UID:-0}}}"
-  ( sleep "$limite"; pkill -9 -f -- "$sockets" ) >/dev/null 2>&1 &
+  sockets="${sockets%/}/"
+  (
+    trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM
+    sleep "$limite" &
+    wait
+    pkill -9 -f -- "$sockets"
+  ) >/dev/null 2>&1 &
   vigia=$!
   "$@" || status=$?
   kill "$vigia" 2>/dev/null || true
